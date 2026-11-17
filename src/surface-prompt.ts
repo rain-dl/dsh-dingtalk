@@ -1,5 +1,5 @@
 /**
- * WeChat surface-prompt helpers: session-id extraction for prompt assembly
+ * DingTalk surface-prompt helpers: session-id extraction for prompt assembly
  * and the model-facing runtime-context text.
  *
  * DSH interpolates `{{variable}}` in runtime-context text; an unknown
@@ -55,12 +55,12 @@ export function sanitizeRuntimeContextText(text: string): string {
   return text.replaceAll("{{", "{ {");
 }
 
-export function weChatSurfaceText(opts: {
+export function dingTalkSurfaceText(opts: {
   enabled: boolean;
   prompt: string;
-  source: "wechat" | "gui" | undefined;
+  source: "dingtalk" | "gui" | undefined;
 }): string {
-  if (!opts.enabled || opts.source !== "wechat") return "";
+  if (!opts.enabled || opts.source !== "dingtalk") return "";
   const prompt = opts.prompt.trim();
   if (!prompt) return "";
   return sanitizeRuntimeContextText(prompt);

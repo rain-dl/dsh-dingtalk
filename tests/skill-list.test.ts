@@ -12,6 +12,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -19,16 +20,23 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 import {
   formatHelp,
   isBypassSlashCommand,
@@ -136,30 +144,19 @@ function makeBridge(options: HarnessOptions = {}) {
     on: () => () => {},
   };
 
-  const cfg = { ...defaultConfig(), storageDir: dir, cwd, mergeSilenceMs: 0 };
-  const bridge = new WeChatDSHBridge(ctx as never, cfg as never);
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  const cfg = { ...defaultConfig(), cardStreaming: false, storageDir: dir, cwd, mergeSilenceMs: 0 };
+  const bridge = new DingTalkDSHBridge(ctx as never, cfg as never);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   live.push(bridge);
   return { bridge, received, dir, cwd };
 }
 
 function text(body: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [{ type: 1, text_item: { text: body } }],
-  };
+  return inboundText(body);
 }
 
 const asInbound = (bridge: unknown) => bridge as { handleMessage(m: unknown): Promise<void> };
-const replies = () => sendTextMessage.mock.calls.map((call) => call[1] as string);
+const replies = () => sendTextMessage.mock.calls.map((call) => call[0] as string);
 const lastReply = () => replies().at(-1) ?? "";
 
 /** Bind the peer to the harness session so `agents.get()` finds a live agent. */

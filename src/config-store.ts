@@ -1,5 +1,5 @@
 /**
- * Editable WeChat configuration, persisted to `~/.dsh-wechat/config.json`.
+ * Editable DingTalk configuration, persisted to `~/.dsh-dingtalk/config.json`.
  *
  * Merge order (later wins): built-in defaults ← composition `config:` block
  * ← config.json (edited from the Settings page).
@@ -13,18 +13,16 @@ import {
   normalizeWorkStepsConfig,
   WORK_STEPS_MODES,
   type StatusMode,
-  type WeChatDSHConfig,
+  type DingTalkDSHConfig,
   type WorkStepsMode,
 } from "./config.js";
 import { ensurePrivateDir, writePrivateFile } from "./utils/secure-fs.js";
 
 export type EditableConfig = Pick<
-  WeChatDSHConfig,
-  | "baseUrl"
-  | "cdnBaseUrl"
-  | "botType"
+  DingTalkDSHConfig,
   | "cwd"
   | "textChunkLimit"
+  | "cardStreaming"
   | "cardTimeoutMs"
   | "crossSessionNotify"
   | "notifyTaskEvents"
@@ -34,7 +32,7 @@ export type EditableConfig = Pick<
   | "finalOnlyCeilingMs"
   | "surfacePromptEnabled"
   | "surfacePrompt"
-  | "sendWechatRateLimitPerMinute"
+  | "sendRateLimitPerMinute"
   | "allowedUsers"
   | "allowRemotePermissionEscalation"
   | "allowAnyFilePath"
@@ -51,11 +49,9 @@ export type EditableConfig = Pick<
 >;
 
 export const EDITABLE_KEYS: Array<keyof EditableConfig> = [
-  "baseUrl",
-  "cdnBaseUrl",
-  "botType",
   "cwd",
   "textChunkLimit",
+  "cardStreaming",
   "cardTimeoutMs",
   "crossSessionNotify",
   "notifyTaskEvents",
@@ -65,7 +61,7 @@ export const EDITABLE_KEYS: Array<keyof EditableConfig> = [
   "finalOnlyCeilingMs",
   "surfacePromptEnabled",
   "surfacePrompt",
-  "sendWechatRateLimitPerMinute",
+  "sendRateLimitPerMinute",
   "allowedUsers",
   "allowRemotePermissionEscalation",
   "allowAnyFilePath",
@@ -83,6 +79,7 @@ export const EDITABLE_KEYS: Array<keyof EditableConfig> = [
 
 /** Boolean config keys: a non-boolean from a hand-edited file would be truthy-by-accident. */
 const BOOLEAN_KEYS: ReadonlySet<string> = new Set([
+  "cardStreaming",
   "surfacePromptEnabled",
   "crossSessionNotify",
   "notifyTaskEvents",
@@ -217,8 +214,8 @@ export class ConfigStore {
   }
 
   /** Resolve the effective config: composition defaults overridden by stored values. */
-  resolve(base: WeChatDSHConfig): WeChatDSHConfig {
-    const out: WeChatDSHConfig = { ...base };
+  resolve(base: DingTalkDSHConfig): DingTalkDSHConfig {
+    const out: DingTalkDSHConfig = { ...base };
     for (const key of EDITABLE_KEYS) {
       const value = this.overrides[key];
       if (value !== undefined) {
@@ -241,7 +238,7 @@ export class ConfigStore {
       // 0 is meaningful here (unlimited), so the guard only rejects a value
       // that cannot describe a rate at all: non-numeric, non-finite or
       // negative. A negative limit would refuse EVERY push.
-      if (key === "sendWechatRateLimitPerMinute" && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) continue;
+      if (key === "sendRateLimitPerMinute" && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) continue;
       // The allowlist gates inbound processing, so a malformed value must
       // not be stored: `["u1", 42]` would compare against a number forever.
       if (key === "allowedUsers" && (!Array.isArray(value) || value.some((id) => typeof id !== "string"))) continue;

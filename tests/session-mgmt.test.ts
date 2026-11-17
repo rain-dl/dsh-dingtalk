@@ -15,18 +15,25 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { DshOps } from "../src/dsh/ops.js";
 import { mintSessionId } from "../src/dsh/sessions.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 function makeMockAgent(id: string) {
   const received: Array<{ content: unknown; source: unknown; id?: string }> = [];
@@ -56,10 +63,11 @@ function makeBridge(agent: { agent: unknown; received: unknown[] }) {
     get: (name: string) => (name === "agents" ? agentsService : undefined),
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "u", savedAt: "" };
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   return bridge;
 }
 
@@ -176,7 +184,7 @@ describe("listSessions filters archived sessions", () => {
 });
 
 describe("/session new reuses a blank session", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -236,7 +244,6 @@ describe("/session new reuses a blank session", () => {
     const user = anyBridge.state.getUser("u1");
     expect(user.sessionId).toBe("blank-new"); // newest blank
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("已复用空白会话"),
       expect.anything(),
     );
@@ -251,7 +258,6 @@ describe("/session new reuses a blank session", () => {
     await anyBridge.handleSessionCommand("u1", { kind: "new" });
     expect(user.sessionId).toBe("current-blank");
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("已在空白会话"),
       expect.anything(),
     );
@@ -271,7 +277,6 @@ describe("/session new reuses a blank session", () => {
     expect(user.sessionId).not.toBe(before);
     expect(user.sessionId).toMatch(/^session-/);
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("已创建新会话"),
       expect.anything(),
     );
@@ -299,7 +304,7 @@ describe("/session new reuses a blank session", () => {
     user.sessionId = "";
     await anyBridge.handleSessionCommand("u1", { kind: "new" });
 
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("已创建新会话");
     expect(body).toContain("• 预设: 标准模式");
     expect(body).toContain("模型: deepseek/deepseek-chat");
@@ -320,7 +325,7 @@ describe("/session new reuses a blank session", () => {
     user.sessionId = "";
     await anyBridge.handleSessionCommand("u1", { kind: "new" });
 
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("已复用空白会话");
     expect(body).toContain("• 预设: 创造模式");
     expect(body).toContain("模型: deepseek/deepseek-chat");
@@ -339,12 +344,10 @@ describe("/session new reuses a blank session", () => {
     expect(user.sessionId).not.toBe("session-corrupt");
     expect(user.sessionId).toMatch(/^session-/);
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("原会话 session-corrupt 已损坏"),
       expect.anything(),
     );
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("已新建会话"),
       expect.anything(),
     );
@@ -364,7 +367,6 @@ describe("/session new reuses a blank session", () => {
     const user = anyBridge.state.getUser("u1");
     expect(user.sessionId).toBe("real-blank");
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("已复用空白会话"),
       expect.anything(),
     );
@@ -385,7 +387,6 @@ describe("/session new reuses a blank session", () => {
     const user = anyBridge.state.getUser("u1");
     expect(user.sessionId).toBe("blank-respelled");
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("已复用空白会话"),
       expect.anything(),
     );
@@ -407,7 +408,7 @@ describe("/session new reuses a blank session", () => {
 });
 
 describe("/workspace list counts exclude archived sessions", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -433,12 +434,10 @@ describe("/workspace list counts exclude archived sessions", () => {
     anyBridge.state.ensureUser("u1", "C:\\work");
     await anyBridge.handleWorkspaceCommand("u1", { kind: "list" });
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("C:\\work（2 会话）"),
       expect.anything(),
     );
     expect(sendTextMessage).toHaveBeenCalledWith(
-      "u1",
       expect.stringContaining("D:\\other（1 会话）"),
       expect.anything(),
     );
@@ -446,7 +445,7 @@ describe("/workspace list counts exclude archived sessions", () => {
 });
 
 describe("/workspace switch reports the restored session", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -488,7 +487,7 @@ describe("/workspace switch reports the restored session", () => {
     await anyBridge.handleWorkspaceCommand("u1", { kind: "switch", target: "1" });
     const user = anyBridge.state.getUser("u1");
     expect(user.sessionId).toBe("session-visible-1");
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("已切换到工作区: work — C:\\work");
     expect(body).toContain("已恢复会话: 修切换回显（session-visible-1）");
   });
@@ -502,7 +501,7 @@ describe("/workspace switch reports the restored session", () => {
     await anyBridge.handleWorkspaceCommand("u1", { kind: "switch", target: "1" });
     const user = anyBridge.state.getUser("u1");
     expect(user.sessionId).toBe("s-visible");
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("已恢复会话: 可见会话（s-visible）");
     expect(body).not.toContain("s-archived");
   });
@@ -516,7 +515,7 @@ describe("/workspace switch reports the restored session", () => {
     await anyBridge.handleWorkspaceCommand("u1", { kind: "switch", target: "1" });
     const user = anyBridge.state.getUser("u1");
     expect(user.sessionId).toBe("");
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("已切换到工作区: work — C:\\work");
     expect(body).toContain("该工作区暂无会话，发送消息将创建");
     // No session bound → nothing to describe; the preset/model row would be
@@ -545,7 +544,7 @@ describe("/workspace switch reports the restored session", () => {
     });
 
     await anyBridge.handleWorkspaceCommand("u1", { kind: "switch", target: "1" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("已恢复会话: 可见会话（s-visible）");
     expect(body).toContain("• 预设: 创造模式");
     expect(body).toContain("模型: deepseek/deepseek-reasoner");
@@ -554,7 +553,7 @@ describe("/workspace switch reports the restored session", () => {
 });
 
 describe("/session list windowing", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -604,7 +603,7 @@ describe("/session list windowing", () => {
   it("shows 20 rows plus a 看更多 hint by default", async () => {
     const { anyBridge } = setupSessions(25);
     await anyBridge.handleSessionCommand("u1", { kind: "list" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(20);
     expect(body).toContain("显示 20/25，看更多: /s list all（或 /s list <数量>）");
   });
@@ -612,7 +611,7 @@ describe("/session list windowing", () => {
   it("shows exactly the requested count without a hint", async () => {
     const { anyBridge } = setupSessions(25);
     await anyBridge.handleSessionCommand("u1", { kind: "list", limit: 25 });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(25);
     expect(body).not.toContain("看更多");
   });
@@ -620,7 +619,7 @@ describe("/session list windowing", () => {
   it("shows every row with all and no hint", async () => {
     const { anyBridge } = setupSessions(25);
     await anyBridge.handleSessionCommand("u1", { kind: "list", all: true });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(25);
     expect(body).not.toContain("看更多");
   });
@@ -628,7 +627,7 @@ describe("/session list windowing", () => {
   it("omits the hint when the window covers the whole list", async () => {
     const { anyBridge } = setupSessions(20);
     await anyBridge.handleSessionCommand("u1", { kind: "list" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(20);
     expect(body).not.toContain("看更多");
   });
@@ -636,7 +635,7 @@ describe("/session list windowing", () => {
   it("keeps the switch snapshot at the full list, so /s switch 25 still works", async () => {
     const { anyBridge, user } = setupSessions(25);
     await anyBridge.handleSessionCommand("u1", { kind: "list" });
-    expect(renderedRows(String(sendTextMessage.mock.calls[0]?.[1]))).toHaveLength(20);
+    expect(renderedRows(String(sendTextMessage.mock.calls[0]?.[0]))).toHaveLength(20);
     await anyBridge.handleSessionCommand("u1", { kind: "switch", index: 25 });
     // Row 25 was never displayed, but the number resolves against the full
     // recency-ordered list (the documented behaviour).
@@ -646,14 +645,14 @@ describe("/session list windowing", () => {
   it("advertises the scoped hint form for list current", async () => {
     const { anyBridge } = setupSessions(25);
     await anyBridge.handleSessionCommand("u1", { kind: "list", scope: "current" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(20);
     expect(body).toContain("看更多: /s list current all（或 /s list current <数量>）");
   });
 });
 
 describe("/s list current matches a canonically equal cwd", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -702,7 +701,7 @@ describe("/s list current matches a canonically equal cwd", () => {
     fs.mkdirSync(path.join(dir, "sub"), { recursive: true });
     const anyBridge = setup(path.join(dir, "."), [dir, path.join(dir, "sub", ".."), "C:\\elsewhere"]);
     await anyBridge.handleSessionCommand("u1", { kind: "list", scope: "current" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(2);
   });
 
@@ -710,7 +709,7 @@ describe("/s list current matches a canonically equal cwd", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-cwd-"));
     const anyBridge = setup(dir, ["C:\\elsewhere"]);
     await anyBridge.handleSessionCommand("u1", { kind: "list", scope: "current" });
-    expect(String(sendTextMessage.mock.calls[0]?.[1])).toContain("暂无会话");
+    expect(String(sendTextMessage.mock.calls[0]?.[0])).toContain("暂无会话");
   });
 
   it("excludes sessions with no recorded cwd", async () => {
@@ -722,14 +721,14 @@ describe("/s list current matches a canonically equal cwd", () => {
       { header: { id: "no-cwd", createdAt: 1 } },
     ];
     await anyBridge.handleSessionCommand("u1", { kind: "list", scope: "current" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(1);
     expect(body).toContain("has-cwd");
   });
 });
 
 describe("/workspace list windowing and ordering label", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -769,7 +768,7 @@ describe("/workspace list windowing and ordering label", () => {
   it("labels the order as insertion order and windows to 20 by default", async () => {
     const anyBridge = setup(25);
     await anyBridge.handleWorkspaceCommand("u1", { kind: "list" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("📂 工作区列表（按添加顺序，共 25 个）");
     expect(body).not.toContain("按最近使用排序");
     expect(renderedRows(body)).toHaveLength(20);
@@ -779,7 +778,7 @@ describe("/workspace list windowing and ordering label", () => {
   it("shows every workspace with all and no hint", async () => {
     const anyBridge = setup(25);
     await anyBridge.handleWorkspaceCommand("u1", { kind: "list", all: true });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(25);
     expect(body).not.toContain("看更多");
   });
@@ -787,7 +786,7 @@ describe("/workspace list windowing and ordering label", () => {
   it("honours an explicit count", async () => {
     const anyBridge = setup(25);
     await anyBridge.handleWorkspaceCommand("u1", { kind: "list", limit: 22 });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(renderedRows(body)).toHaveLength(22);
     expect(body).toContain("显示 22/25");
   });
@@ -808,7 +807,7 @@ describe("/workspace list windowing and ordering label", () => {
     // user.cwd spelled with a trailing separator still marks ws-0.
     state.update("u1", { cwd: `${dir}${path.sep}` });
     await anyBridge.handleWorkspaceCommand("u1", { kind: "list" });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     const rows = body.split("\n").filter((l) => /^\d+\. /.test(l));
     expect(rows[0]).toContain("ws-0");
     expect(rows[0]).toContain("◀ 当前");
@@ -817,7 +816,7 @@ describe("/workspace list windowing and ordering label", () => {
 });
 
 describe("/session switch reports the session name", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -842,7 +841,7 @@ describe("/session switch reports the session name", () => {
     anyBridge.ops.readSessionTitle = async (id: string) => (id === "session-new" ? "最新会话" : "旧会话");
     anyBridge.state.ensureUser("u1", "C:\\work");
     await anyBridge.handleSessionCommand("u1", { kind: "switch", index: 1 });
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("已切换到会话 最新会话（session-new） — C:\\work");
     expect(body).toContain("Agent");
   });
@@ -879,7 +878,7 @@ describe("/session switch reports the session name", () => {
     anyBridge.state.ensureUser("u1", "C:\\work");
     await anyBridge.handleSessionCommand("u1", { kind: "switch", index: 1 });
 
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("• 预设: 创造模式");
     expect(body).toContain("模型: deepseek/deepseek-reasoner");
     expect(body).toContain("思考等级: 高");
@@ -907,7 +906,7 @@ describe("/session switch reports the session name", () => {
     anyBridge.state.ensureUser("u1", "C:\\work");
     await anyBridge.handleSessionCommand("u1", { kind: "switch", index: 1 });
 
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain("• 预设: 标准模式");
     // No effort set anywhere → the model default, never an empty slot.
     expect(body).toContain("思考等级: 默认");
@@ -943,7 +942,7 @@ describe("/session switch reports the session name", () => {
 
     expect(user.sessionId).toBe("current-new");
     expect(user.cwd).toBe("C:\\work");
-    expect(String(sendTextMessage.mock.calls[1]?.[1])).toContain("current-new");
+    expect(String(sendTextMessage.mock.calls[1]?.[0])).toContain("current-new");
   });
 });
 
@@ -1052,7 +1051,7 @@ describe("DshOps pin outcomes map the host's own results", () => {
 });
 
 describe("/session pin and unpin", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -1144,7 +1143,7 @@ describe("/session pin and unpin", () => {
   }
 
   function lastReply(): string {
-    return String(sendTextMessage.mock.calls[sendTextMessage.mock.calls.length - 1]?.[1]);
+    return String(sendTextMessage.mock.calls[sendTextMessage.mock.calls.length - 1]?.[0]);
   }
 
   // Activity: a-newest 300 > b 200 > c-oldest 100. `c-oldest` is pinned, so a

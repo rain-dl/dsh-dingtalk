@@ -1,39 +1,56 @@
 /**
- * The core bridge: WeChat iLink ⇄ DSH agents.
+ * The core bridge: DingTalk ⇄ DSH agents.
  *
- * Ported design from wechat-opencode (MIT) — https://github.com/pan17/wechat-opencode
- * The OpenCode Server half is replaced by direct in-process DSH service
- * calls: agents are created/resumed through the `agents` registry, WeChat
- * messages enter via `agent.followup`, assistant output leaves via the
- * `session/event` feed, and approval/question cards are MIRRORED to WeChat
- * from the Host `approval/request` and `user-questions/request` waterfalls
- * — the decision point and trigger policy stay exactly as in the GUI
- * (`approval.request` from sandbox escalation, `userQuestions.ask` from
- * the native ask tool). The bridge races `next()` (GUI / other answerers)
- * against the WeChat reply. Whoever answers first wins; there is no
- * custom approval list.
+ * Derived from dsh-wechat (MIT) — https://github.com/pan17/dsh-wechat — whose
+ * channel layer was itself ported from dsh-wechat. Only the transport was
+ * replaced; the DSH half stays the same: agents are created/resumed through the
+ * `agents` registry, DingTalk messages enter via `agent.followup`, assistant
+ * output leaves via the `session/event` feed, and approval/question cards are
+ * MIRRORED to DingTalk from the Host `approval/request` and
+ * `user-questions/request` waterfalls — the decision point and trigger policy
+ * stay exactly as in the GUI (`approval.request` from sandbox escalation,
+ * `userQuestions.ask` from the native ask tool). The bridge races `next()`
+ * (GUI / other answerers) against the DingTalk reply. Whoever answers first
+ * wins; there is no custom approval list.
+ *
+ * Transport summary: DingTalk Stream Mode (one WebSocket, pushed callbacks) in,
+ * session-webhook / robot API out, and one streaming AI card per turn.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { login, loadToken, type TokenData } from "../weixin/auth.js";
-import { startMonitor, clearSyncBuf } from "../weixin/monitor.js";
-import { sendTextMessage, sendMediaMessage, splitText } from "../weixin/send.js";
 import {
-  sendTyping as apiSendTyping,
-  getConfig as apiGetConfig,
-  isInvalidRequestError,
-  isMessageLimitError,
-  isSessionTimeoutError,
-} from "../weixin/api.js";
-import { MessageItemType, MessageType, TypingStatus, UploadMediaType } from "../weixin/types.js";
-import type { WeixinMessage } from "../weixin/types.js";
-import { extractText, findMediaItem, isHoldableMediaItem, weixinMessageToPrompt } from "../adapter/inbound.js";
-import { formatForWeChat } from "../adapter/outbound.js";
+  createDingTalkApi,
+  isAuthError,
+  isRateLimitError,
+  isRejectedError,
+  isTransientError,
+  type DingTalkApi,
+} from "../dingtalk/api.js";
+import { CARD_CLOSED_TEXT, DingTalkCardStream } from "../dingtalk/card.js";
+import {
+  clearCredentials,
+  loadCredentials,
+  publicCredentialView,
+  saveCredentials,
+  type ResolvedCredentials,
+} from "../dingtalk/credentials.js";
+import { sendMediaMessage, sendTextMessage, splitText, type SendContext } from "../dingtalk/send.js";
+import { DingTalkStream, type StreamStatus } from "../dingtalk/stream.js";
+import {
+  REACTION_THINKING_NAME,
+  normalizeRobotCallback,
+  type DingTalkCredentials,
+  type InboundMessage,
+  type InboundAttachment,
+  type ReplyTarget,
+} from "../dingtalk/types.js";
+import { dingTalkMessageToPrompt, isHoldableAttachment } from "../adapter/inbound.js";
+import { formatForDingTalk } from "../adapter/outbound.js";
 import { ExecutionProcess } from "../adapter/process-format.js";
 import type { AssistantStreamFrame, OutputContentBlock, ToolCallData, ToolResultData } from "../dsh/types.js";
-import { formatQuestionForWeChat, parseQuestionReply, buildAnswer } from "../adapter/question-format.js";
+import { formatQuestionForDingTalk, parseQuestionReply, buildAnswer } from "../adapter/question-format.js";
 import { formatApprovalCard, parseApprovalReply } from "../adapter/approval-format.js";
 import { AgentStore, type BridgeContext } from "../dsh/sessions.js";
 import { DshOps } from "../dsh/ops.js";
@@ -57,7 +74,7 @@ import {
 import {
   defaultConfig,
   normalizeWorkSteps,
-  type WeChatDSHConfig,
+  type DingTalkDSHConfig,
   type WorkStepsMode,
 } from "../config.js";
 import { EDITABLE_KEYS, type ConfigStore, type EditableConfig } from "../config-store.js";
@@ -143,9 +160,6 @@ import {
   type SkillMatch,
 } from "./skill-catalog.js";
 
-/** WeChat gateway continuous-message limit per user interaction window. */
-const MSG_LIMIT_MAX = 10;
-const MSG_LIMIT_WARN = 7;
 /**
  * Code points of an assistant message quoted in a cross-session notice.
  * The CONCLUSION lives at the END of an assistant message, so the quote is
@@ -153,6 +167,13 @@ const MSG_LIMIT_WARN = 7;
  * the file…") in exactly the case the notice exists to summarise.
  */
 const PREVIEW_CHARS = 80;
+/**
+ * Longest a turn card may stay open. A turn that never reports `turn/end`
+ * (crashed agent, lost event) would otherwise leave a spinner in the chat.
+ */
+const CARD_MAX_OPEN_MS = 60 * 60_000;
+/** Ceiling for one inbound attachment (bytes); DingTalk's own limit is lower. */
+const INBOUND_FILE_MAX_BYTES = 50 * 1024 * 1024;
 /** Bound memory for service-identified inbound replays; equal text is never a key. */
 const INBOUND_TTL_MS = 30 * 60_000;
 const INBOUND_MAX_SEEN = 4096;
@@ -180,40 +201,15 @@ const ASSISTANT_PREVIEW_MAX_SESSIONS = 64;
 const ACTIVITY_MAX_SESSIONS = 512;
 const MODEL_OVERRIDE_MAX_SESSIONS = 128;
 /**
- * One-shot TTL for a WeChat-injected message id. The mark is consumed by the
+ * One-shot TTL for a DingTalk-injected message id. The mark is consumed by the
  * `user/message` echo; an echo that never arrives (turn cancelled, agent
  * never claimed the inbox item) must not pin the id for the process lifetime.
  * Generous because queue-mode delivery can take minutes while the agent is
  * busy — dropping the mark early would mislabel the next turn as GUI-driven
- * and silently drop the WeChat surface prompt for it.
+ * and silently drop the DingTalk surface prompt for it.
  */
-const WECHAT_MSG_ID_TTL_MS = 10 * 60_000;
-const WECHAT_MSG_IDS_MAX = 512;
-/** typing_ticket cache TTL — re-fetch via getconfig after expiry. */
-const TYPING_TICKET_TTL_MS = 5 * 60_000;
-/**
- * Periodically re-send TYPING (status=1) while the agent is running, so the
- * WeChat client's own typing-indicator timeout doesn't hide the indicator
- * during long turns. WeChat's indicator typically auto-hides within ~10–30s
- * without a refresh; 10s keeps it consistently visible throughout the turn.
- */
-const TYPING_KEEPALIVE_MS = 10_000;
-/**
- * TTL fallback for the typing indicator. The safety timer is refreshed on
- * every keepalive tick, so under normal operation it never fires. It only
- * kicks in when the keepalive loop itself stops (e.g. the interval callback
- * fails repeatedly or some other fault blocks the timer queue) — at which
- * point we force-clear the typing indicator to avoid a stuck "正在输入".
- * Matches openclaw's 2-minute safety net.
- */
-const TYPING_SAFETY_TIMEOUT_MS = 2 * 60_000;
-/**
- * How long dispose waits for a "正在输入" CANCEL to leave the socket before it
- * aborts the request. Short on purpose: the DSH desktop allows the host 10 s
- * of graceful teardown before SIGTERM, and a cosmetic bubble is not worth
- * spending that budget on. The request timer is `unref`'d as well, so even a
- * silent gateway cannot pin the process.
- */
+const DINGTALK_MSG_ID_TTL_MS = 10 * 60_000;
+const DINGTALK_MSG_IDS_MAX = 512;
 const TYPING_DISPOSE_BUDGET_MS = 1_000;
 /** A model selection override for one agent (`/model switch` / `/reasoning`). */
 interface ModelOverride {
@@ -222,11 +218,21 @@ interface ModelOverride {
   reasoningEffort?: string;
 }
 
-export interface LoginState {
-  phase: "idle" | "waiting-qr" | "scaned" | "logged-in" | "failed";
-  qrUrl?: string;
+/**
+ * Connection state shown by the settings page.
+ *
+ * DingTalk authenticates with an app credential pair (AppKey/AppSecret) plus a
+ * robot code instead of a QR login, so there is no scan step: the only
+ * "not configured" phase is `waiting-credentials`.
+ */
+export interface ConnectionState {
+  phase: "idle" | "waiting-credentials" | "connecting" | "connected" | "failed";
+  /** AppKey currently in effect (never the secret). */
+  clientId?: string;
+  robotCode?: string;
   error?: string;
-  botId?: string;
+  /** Long-connection diagnostics (state, reconnect count, last callback). */
+  stream?: StreamStatus;
 }
 
 /** Closed approval outcomes the Host waterfall accepts. */
@@ -316,7 +322,7 @@ export interface QuestionRequestLike {
 
 /**
  * One pending question card mirrored from a `user-questions/request`.
- * WeChat answers settle `settleWechat`; GUI answers arrive via `next()`.
+ * DingTalk answers settle `settleWechat`; GUI answers arrive via `next()`.
  */
 interface PendingQuestion {
   rpcId: string;
@@ -328,6 +334,28 @@ interface PendingQuestion {
   settled: boolean;
   settleWechat: ((answer: AskUserQuestionAnswer) => void) | null;
   cancelWechat: ((reason: unknown) => void) | null;
+}
+
+/**
+ * One turn's card surface.
+ *
+ * `stream === null` while the card has not been created yet (the turn has
+ * produced no output). `disabled` latches after a creation failure so the rest
+ * of THAT turn falls back to plain text instead of retrying a card that will
+ * not appear.
+ */
+interface TurnCard {
+  sessionId: string;
+  /** Accumulated markdown body (work steps + answer), in push order. */
+  body: string[];
+  stream: DingTalkCardStream | null;
+  disabled: boolean;
+  /**
+   * Liveness ceiling for the card. A turn whose `turn/end` never arrives (a
+   * crashed agent, a lost event) must not leave a spinner in the chat forever;
+   * once it fires, the rest of the turn is delivered as ordinary messages.
+   */
+  ceiling?: NodeJS.Timeout;
 }
 
 /**
@@ -368,13 +396,13 @@ interface PendingFinal {
  * dispose before delivery) leaves no file behind and no network round trip.
  *
  * `newestSourceAt` is the newest message timestamp seen (or arrival time when
- * iLink supplied none) and exists for exactly one rule: an OUT-OF-ORDER older
+ * DingTalk supplied none) and exists for exactly one rule: an OUT-OF-ORDER older
  * message must not extend the silence timer — otherwise a late replay could
  * hold a batch open indefinitely while the user waits.
  *
  * `silence` is absent while a `..` suffix holds the batch open; `ceiling` is
  * the forced release that always exists, so no batch can outlive
- * {@link WeChatDSHBridge.mergeForcedReleaseMs} regardless of suffixes,
+ * {@link DingTalkDSHBridge.mergeForcedReleaseMs} regardless of suffixes,
  * message storms or a previous batch that never settles. `mediaTimer` is the
  * attachment-specific wait (its own, shorter default) and is cleared on every
  * flush path together with the other two.
@@ -399,12 +427,12 @@ interface MergeState {
 /** One buffered item: the user's words, or an attachment waiting for them. */
 type MergeEntry =
   | { kind: "text"; text: string; at: number }
-  | { kind: "media"; msg: WeixinMessage; at: number };
+  | { kind: "media"; msg: InboundMessage; at: number };
 
 /**
  * One pending approval card mirrored from an `approval/request`.
  * Identical information and choices to the GUI card; whoever answers
- * first (GUI click or WeChat reply) wins.
+ * first (GUI click or DingTalk reply) wins.
  */
 interface PendingApproval {
   rpcId: string;
@@ -430,7 +458,7 @@ interface PendingApproval {
  * - `execute(agent, line, signal)` — full parse + dispatch; returns the
  *   settled `CommandExecution` (`{ commandId, result: CommandResult }`)
  *   or `undefined` for invalid syntax / unknown names. The bridge reads
- *   `result.kind` / `result.text` and renders to WeChat. Per the host
+ *   `result.kind` / `result.text` and renders to DingTalk. Per the host
  *   type contract, `CommandResult` is `{ kind: 'success', text? }` or
  *   `{ kind: 'error', text }` — the success text is optional (some
  *   commands reply through `sourceEventSeq` instead), the error text
@@ -453,7 +481,7 @@ export interface NativeCommandsSurface {
    * Mirrors `@deepseek-ai/dsh-commands.CommandRuntime.execute`. The host
    * signature is `(agent, line, images, signal)` — `images` is the composer
    * attachment batch (base64-encoded), and `signal` is the UI request's
-   * cancellation signal. WeChat has no composer attachment surface, so the
+   * cancellation signal. The chat client has no composer attachment surface, so the
    * bridge always passes `[]`; the previous 3-arg call placed the signal
    * in `images`'s slot, leaving `signal` undefined inside the host handler
    * and triggering `Cannot read properties of undefined (reading
@@ -487,7 +515,7 @@ type CachedMessage = OutboundMessage;
  *
  * "Last N characters" cannot be `slice(-N)`: that counts UTF-16 units, so
  * a tail beginning with an astral character (most emoji) starts on a lone
- * low surrogate. WeChat shows that as U+FFFD, and the excerpt would be
+ * low surrogate. DingTalk shows that as U+FFFD, and the excerpt would be
  * visibly corrupted at exactly the boundary this helper exists to pick.
  * The walk runs backwards from the end, so a multi-kilobyte message costs
  * nothing beyond the code points actually kept.
@@ -540,11 +568,11 @@ function workStepsLabel(mode: WorkStepsMode): string {
 }
 
 /**
- * Sliding 60-second limiter for agent-initiated `send_wechat` pushes.
+ * Sliding 60-second limiter for agent-initiated `send_dingtalk` pushes.
  *
  * A sliding window, not a fixed bucket: a bucket would let 2× the limit
  * through across a bucket boundary, and the thing being protected is
- * WeChat's own 10-message gateway window, which is also a rolling window.
+ * DingTalk's robot rate limit, which is also a rolling window.
  * Timestamps of ACCEPTED pushes only — a refused call must not extend the
  * window, or the model could keep the limiter tripped forever by retrying.
  */
@@ -582,58 +610,59 @@ class PushRateWindow {
   }
 }
 
-export class WeChatDSHBridge {
+export class DingTalkDSHBridge {
   private readonly ctx: BridgeContext;
-  private config: WeChatDSHConfig;
+  private config: DingTalkDSHConfig;
   private readonly configStore?: ConfigStore;
   private readonly state: StateStore;
   private readonly agents: AgentStore;
   private readonly ops: DshOps;
 
-  private token: TokenData | null = null;
+  private credentials: DingTalkCredentials | null = null;
+  /** Where the credentials came from (env wins over the private file). */
+  private credentialsSource: "file" | "env" | null = null;
+  /** DingTalk OpenAPI client; owns the access-token cache. */
+  private readonly api: DingTalkApi = createDingTalkApi();
   /**
-   * Gateway rejected the current bot session (`-14` / session timeout).
-   * Distinct from `token === null` (never logged in / mid re-login).
-   * While invalid and not given up, outbound is parked and flushed on recover.
-   * Cleared when getUpdates succeeds again or a fresh QR login lands.
+   * The Stream long connection is down (network drop, gateway restart, …).
+   * Distinct from `credentials === null` (nothing configured yet). While
+   * down, outbound is parked and flushed as soon as the stream returns.
    */
-  private tokenInvalid = false;
+  private streamDown = false;
   /**
-   * `-14` recovery exhausted (re-scan hint). Further outbound is dropped,
-   * and any parked items are discarded.
+   * DingTalk rejected the credentials (401/403). Retrying cannot help, so
+   * outbound is dropped rather than parked and the settings page says so.
    */
-  private tokenGiveUp = false;
+  private credentialsRejected = false;
   /**
-   * Single WeChat peer. First inbound user wins; later distinct
-   * `from_user_id`s are ignored. Single-user deployments only.
+   * Single DingTalk peer: the first staff id that messages the robot. Later
+   * distinct senders are ignored (single-user deployments only).
    */
   private peerUserId: string | null = null;
   /**
-   * Peer id written into `allowedUsers` by the S3 upgrade seeding, until its
+   * Peer id written into `allowedUsers` by the upgrade seeding, until its
    * one-time notice has been delivered (see {@link notifyAllowlistSeed}).
-   * Reading it is what makes the notice exactly-once instead of once per
-   * inbound message.
    */
   private allowlistSeededPeer: string | null = null;
   /**
-   * Latest inbound iLink `context_token` for the peer. Wired into the
-   * send payload when present; never used as a send gate.
+   * Reply route of the latest inbound message: the session webhook (preferred)
+   * plus the staff/conversation ids a proactive send needs once it expires.
+   * Never a send gate — only a route.
    */
-  private wireContextToken: string | null = null;
-  /** Per-run monitor cancellation; recreated on every reconnect. */
-  private monitorAbort: AbortController | null = null;
-  private monitorRunning = false;
-  private monitorTask: Promise<void> | null = null;
-  /** Per-run QR scan poll cancellation; recreated on every login flow. */
-  private loginAbort: AbortController | null = null;
+  private replyTarget: ReplyTarget | null = null;
+  /** Per-run Stream cancellation; recreated on every connect. */
+  private streamAbort: AbortController | null = null;
+  private streamRunning = false;
+  private streamTask: Promise<void> | null = null;
+  private streamClient: DingTalkStream | null = null;
   private readonly seenInbound = new Map<string, number>();
-  private loginState: LoginState = { phase: "idle" };
+  private connectionState: ConnectionState = { phase: "idle" };
   /** Pending question cards per user (rpcId-keyed, first = active). */
   private readonly pendingQuestions = new Map<string, PendingQuestion[]>();
   /** Pending approval cards per user (rpcId-keyed). */
   private readonly pendingApprovals = new Map<string, PendingApproval[]>();
   /**
-   * Card rpcIds already pushed to WeChat in full, per user. Prevents a
+   * Card rpcIds already pushed to DingTalk in full, per user. Prevents a
    * re-send when the user switches into the card's session after it was
    * already delivered (the card is always re-viewable via /history).
    */
@@ -662,7 +691,7 @@ export class WeChatDSHBridge {
    * conclusion.
    */
   private readonly pendingFinal = new Map<string, PendingFinal>();
-  /** One global queue and budget: dsh-wechat intentionally serves one peer. */
+  /** One global queue and budget: dsh-dingtalk intentionally serves one peer. */
   private outboundCache: CachedMessage[] = [];
   /**
    * `/raw once` armed a single-message passthrough.
@@ -672,9 +701,8 @@ export class WeChatDSHBridge {
    * clears itself on the next message, while the config switch is a mode.
    */
   private passthroughOnceArmed = false;
-  private wechatMsgCount = 0;
   private cacheNoticeSent = false;
-  /** Sliding-window limiter for agent-initiated `send_wechat` pushes. */
+  /** Sliding-window limiter for agent-initiated `send_dingtalk` pushes. */
   private readonly pushRate = new PushRateWindow();
   /** Reentrancy guard for the cap-pressure force-send in `parkOutbound`. */
   private capFlushActive = false;
@@ -719,13 +747,13 @@ export class WeChatDSHBridge {
    */
   private readonly lastActivityBySession = new Map<string, number>();
   /**
-   * Inbound merge window state per WeChat chat (F1). Present only while a
+   * Inbound merge window state per DingTalk chat (F1). Present only while a
    * batch is open or a dispatch is in flight; deleted once drained, so this
    * map never grows past the number of chats being merged (one peer here).
    */
   private readonly mergedText = new Map<string, MergeState>();
   /**
-   * The most recent numbered session list per WeChat user. Keeping the exact
+   * The most recent numbered session list per DingTalk user. Keeping the exact
    * ids (rather than only its scope) lets a following shorthand `/s switch
    * <n>` select the row the user actually saw, even if recency changes before
    * the switch arrives. Explicit `/s switch current <n>` bypasses this
@@ -737,7 +765,7 @@ export class WeChatDSHBridge {
     sessionIds: string[];
   }>();
   /**
-   * `/at` references staged for the NEXT message, per WeChat user (one peer in
+   * `/at` references staged for the NEXT message, per DingTalk user (one peer in
    * practice). In-memory only: a reference is a one-shot intent, and after a
    * restart the user's next sentence is very likely about something else, so
    * resurrecting a stale mention would silently attach unrelated context to a
@@ -745,24 +773,24 @@ export class WeChatDSHBridge {
    */
   private readonly pendingRefs = new Map<string, PendingRefsState>();
   /**
-   * Per-session message-source tracking for the dynamic WeChat surface
-   * prompt: the most recent user-message origin per session ("wechat" when
-   * the last user message was injected from WeChat, "gui" when it came from
-   * the GUI chat box). The global `dsh-wechat-surface` prompt section
-   * consults this via `surfaceSourceFor()` at assembly time, so the WeChat
-   * prompt follows the message source — present exactly while WeChat
+   * Per-session message-source tracking for the dynamic DingTalk surface
+   * prompt: the most recent user-message origin per session ("dingtalk" when
+   * the last user message was injected from DingTalk, "gui" when it came from
+   * the GUI chat box). The global `dsh-dingtalk-surface` prompt section
+   * consults this via `surfaceSourceFor()` at assembly time, so the DingTalk
+   * prompt follows the message source — present exactly while DingTalk
    * messages drive the session, absent while GUI messages do. Entries are
    * lazily dropped after SURFACE_TTL_MS without a touch.
    */
-  private readonly sourceBySession = new Map<string, { source: "wechat" | "gui"; at: number }>();
+  private readonly sourceBySession = new Map<string, { source: "dingtalk" | "gui"; at: number }>();
   /**
-   * Ids of user messages this bridge injected from WeChat (pending their
-   * `user/message` echo), so `handleSessionEvent` can tell WeChat-injected
+   * Ids of user messages this bridge injected from DingTalk (pending their
+   * `user/message` echo), so `handleSessionEvent` can tell DingTalk-injected
    * messages apart from GUI-typed ones. One-shot consumption with a TTL and a
-   * hard cap (see {@link markWechatMessage}).
+   * hard cap (see {@link markDingTalkMessage}).
    */
-  private readonly wechatMessageIds = new Map<string, number>();
-  /** True after plugin dispose; pending waterfall waiters must not settle to WeChat. */
+  private readonly dingTalkMessageIds = new Map<string, number>();
+  /** True after plugin dispose; pending waterfall waiters must not settle to DingTalk. */
   private interactionStopped = false;
   /** Memoized dispose, so `stop()` is idempotent across every disposer path. */
   private disposePromise: Promise<void> | null = null;
@@ -776,55 +804,26 @@ export class WeChatDSHBridge {
    */
   private commandsCtx: NativeCommandsSurface | null = null;
   /**
-   * Per-user typing_ticket cache: the iLink `sendtyping` ticket is short-lived
-   * and tied to the user's current context. We re-fetch via getconfig only on
-   * miss / TTL expiry; otherwise the same ticket is reused across multiple
-   * status changes of the same turn.
+   * The turn surface: one AI card per running turn, created lazily on the
+   * turn's first output and finalised with the complete answer.
+   *
+   * Keyed by user (a single-peer deployment has exactly one entry). The card
+   * carries the work steps AND the answer, so a long turn is one growing card
+   * instead of a wall of messages.
    */
-  private readonly typingTickets = new Map<string, { ticket: string; expiresAt: number }>();
-  /**
-   * Per-user active typing indicator. Tracks which user/session is currently
-   * shown as "正在输入", so we can (a) suppress duplicate TYPING sends on
-   * re-entry, (b) periodically refresh the indicator (TYPING is fire-and-
-   * forget and the WeChat client auto-hides after a few seconds), and
-   * (c) cancel cleanly on turn end / agent error / plugin stop. The
-   * `safety` holder is the TTL fallback — it is refreshed by every keepalive
-   * tick and only fires if the keepalive loop itself stops running.
-   */
-  private readonly typingActive = new Map<string, {
-    sessionId: string;
-    startedAt: number;
-    keepAliveTimer: NodeJS.Timeout;
-    /**
-     * Mutable holder for the TTL fallback, NOT the handle itself.
-     *
-     * Every keepalive tick clears `.current` and installs a fresh timer. A
-     * primitive handle stored here would be a snapshot of the FIRST timer, so
-     * `endTyping` would clear an already-dead one and leave the live timer
-     * armed for its whole 2-minute TTL. That is a ref'd `Timeout` surviving
-     * dispose, i.e. the host process cannot drain its event loop and the DSH
-     * desktop kills it after the 10 s graceful deadline (an in-app update then
-     * refuses to install). Holding the mutable box keeps `endTyping` exact.
-     */
-    safety: { current: NodeJS.Timeout };
-  }>();
-  /**
-   * Typing calls started but not settled. `stop()` waits for these (bounded)
-   * so a CANCEL still reaches WeChat, then aborts {@link disposeAbort} to cut
-   * a hanging one — an in-flight fetch is a live socket plus a request timer,
-   * and the DSH host only lets its process drain once nothing is left.
-   */
-  private readonly typingSends = new Set<Promise<void>>();
+  private readonly turnCards = new Map<string, TurnCard>();
+  /** Reacted inbound messages per user, so the 🤔 can be recalled on turn end. */
+  private readonly reactions = new Map<string, { messageId: string; conversationId: string }>();
   /**
    * Aborted at the END of dispose. Everything still using it is a cosmetic
-   * best-effort request (typing indicator), so cutting it loses nothing but a
-   * "正在输入" bubble that WeChat hides on its own within seconds.
+   * best-effort request (reaction recall, card close), so cutting it loses
+   * nothing but a bubble the client hides on its own.
    */
   private readonly disposeAbort = new AbortController();
 
   constructor(
     ctx: BridgeContext,
-    config: WeChatDSHConfig,
+    config: DingTalkDSHConfig,
     commandsCtx?: NativeCommandsSurface | null,
     configStore?: ConfigStore,
   ) {
@@ -833,6 +832,7 @@ export class WeChatDSHBridge {
     this.configStore = configStore;
     this.state = new StateStore(config.storageDir);
     this.audit = new AuditLog(config.storageDir, (message) => this.log(message));
+    this.seedInboundActivity();
     this.migrateWorkStepsFromUsers();
     this.seedAllowlistFromPeer();
     this.restoreOutboundState();
@@ -842,7 +842,7 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Pre-global-silent installs stored the toggle only on the WeChat user.
+   * Pre-global-silent installs stored the toggle only on the DingTalk user.
    * Copy it into config.json once so the settings page and a later re-scan
    * still see the same value. A stored `workSteps` is an explicit choice and
    * always wins.
@@ -906,20 +906,20 @@ export class WeChatDSHBridge {
   private notifyAllowlistSeed(userId: string): void {
     const peer = this.allowlistSeededPeer;
     if (!peer || peer !== userId) return;
-    if (!this.botReady() || this.tokenGiveUp) return;
+    if (!this.botReady()) return;
     this.allowlistSeededPeer = null;
     void this.sendReply(
       userId,
-      "🔐 升级提示：此前你的微信已是本 bot 的绑定用户，已自动把该账号写入入站白名单（allowedUsers），"
-      + "其它微信用户发消息将被忽略。\n"
-      + `你的微信 user id：${userId}\n`
-      + "查看：/status；修改或清空：DSH 设置 → WeChat → 入站白名单。",
+      "🔐 升级提示：此前你的账号已是本 bot 的绑定用户，已自动写入入站白名单（allowedUsers），"
+      + "其它钉钉用户发消息将被忽略。\n"
+      + `你的钉钉 staffId：${userId}\n`
+      + "查看：/status；修改或清空：DSH 设置 → 钉钉 → 入站白名单。",
     ).catch((err) => {
       this.log(`allowlist seed notice failed: ${String(err)}`);
     });
   }
 
-  /** Bind or create the WeChat user, inheriting the global silent default. */
+  /** Bind or create the DingTalk user, inheriting the global silent default. */
   private ensureBoundUser(userId: string): UserState {
     return this.state.ensureUser(userId, this.config.cwd, { silent: this.workSteps() === "concise" });
   }
@@ -938,21 +938,19 @@ export class WeChatDSHBridge {
       }
       return;
     }
-    this.wechatMsgCount = saved.messageCount;
     this.outboundCache = saved.queue.map((item) => ({ ...item }));
   }
 
   /** Persist the one peer's budget/queue; empty state needs no snapshot. */
   private persistOutboundState(peerUserId = this.peerUserId ?? this.state.all()[0]?.userId): void {
     try {
-      if (!peerUserId || (this.wechatMsgCount === 0 && this.outboundCache.length === 0)) {
+      if (!peerUserId || this.outboundCache.length === 0) {
         this.state.clearOutbound();
         return;
       }
       this.state.setOutbound({
         version: 1,
         peerUserId,
-        messageCount: this.wechatMsgCount,
         queue: this.outboundCache.map((item) => ({ ...item })),
       });
     } catch (err) {
@@ -987,9 +985,9 @@ export class WeChatDSHBridge {
         "serializeOutbound re-entered from inside the outbound critical section: "
         + "a locked body must call the *Locked helper, never a public entry "
         + "(this call would queue itself behind the operation it is awaiting and wedge every later send)";
-      console.error(`[dsh-wechat] ${detail}`);
+      console.error(`[dsh-dingtalk] ${detail}`);
       this.audit.record({ event: "outbound-reentry", detail });
-      throw new Error(`dsh-wechat internal: ${detail}`);
+      throw new Error(`dsh-dingtalk internal: ${detail}`);
     }
     const previous = this.outboundSerial;
     const queued = this.outboundPending > 0;
@@ -1072,7 +1070,7 @@ export class WeChatDSHBridge {
    * point the bound agent may not be ensured yet (cost reasons) and
    * "shape-not-registered" is correctly re-detected inside
    * `tryNativeCommand` — a name that parses but is unregistered simply
-   * falls through. The cost is that dsh-wechat-owned commands whose
+   * falls through. The cost is that dsh-dingtalk-owned commands whose
    * shape parses as a slash name (today: `/rp`, `/rq`, `/stop`) would
    * bypass the card if matched here; those names are explicitly excluded
    * below so the card handler keeps full ownership of their semantics.
@@ -1088,7 +1086,7 @@ export class WeChatDSHBridge {
   /**
    * Probe the host's `ctx.commands` registry for the leading-slash name
    * in `text`; if registered, run the native handler and render its
-   * settled result as a single WeChat reply. Returns `true` iff the
+   * settled result as a single DingTalk reply. Returns `true` iff the
    * reply was sent (the caller should stop processing); returns `false`
    * for every "not ours" case so the local whitelist / forwarding
    * pipeline continues unchanged.
@@ -1133,14 +1131,14 @@ export class WeChatDSHBridge {
       if (!def) return false;
       const abort = new AbortController();
       // The host's execute signature is `(agent, line, images, signal)`.
-      // WeChat has no composer attachment surface, so the images batch is
+      // The chat client has no composer attachment surface, so the images batch is
       // always empty; passing the signal in the third slot (the previous
       // behavior) made the host's `signal` argument undefined and threw
       // `Cannot read properties of undefined (reading 'aborted')` on every
       // native command. See NativeCommandsSurface for the contract.
       result = await this.commandsCtx.execute(agent, text, [], abort.signal);
     } catch (err) {
-      console.warn(`[dsh-wechat] native command ${name} threw: ${String(err)}`);
+      console.warn(`[dsh-dingtalk] native command ${name} threw: ${String(err)}`);
       const detail = err instanceof Error ? err.message : String(err);
       await this.sendReply(userId, `⚠️ 命令执行异常：${maskSecrets(detail)}`);
       return true;
@@ -1185,31 +1183,42 @@ export class WeChatDSHBridge {
     try {
       return this.commandsCtx.list(agent);
     } catch (err) {
-      console.warn(`[dsh-wechat] ctx.commands.list failed: ${String(err)}`);
+      console.warn(`[dsh-dingtalk] ctx.commands.list failed: ${String(err)}`);
       return [];
     }
   }
 
   // ─── Lifecycle ───
 
-  getLoginState(): LoginState {
-    return this.loginState;
+  getConnectionState(): ConnectionState {
+    return this.connectionState;
   }
 
   /** Current effective config (for the settings page). */
-  getConfig(): WeChatDSHConfig {
+  getConfig(): DingTalkDSHConfig {
     return this.config;
   }
 
-  /** Full status snapshot for the settings page / QR page. */
+  /** Full status snapshot for the settings page. */
   getStatus(): Record<string, unknown> {
     const editable: Record<string, unknown> = {};
     for (const key of EDITABLE_KEYS) {
       editable[key] = this.config[key];
     }
+    const streamStatus = this.streamClient?.status() ?? this.connectionState.stream;
     return {
-      ...this.loginState,
-      monitorRunning: this.monitorRunning,
+      ...this.connectionState,
+      stream: streamStatus,
+      hint: this.connectionHint(streamStatus),
+      lastInboundAt: Math.max(
+        this.auditLastInboundAt ?? 0,
+        ...this.state.all().map((u) => u.lastInboundAt ?? 0),
+      ) || undefined,
+      debugLog: this.debugLogPath(),
+      credentials: publicCredentialView(this.config.storageDir),
+      credentialsSource: this.credentialsSource,
+      streamDown: this.streamDown,
+      credentialsRejected: this.credentialsRejected,
       userCount: this.state.all().length,
       users: this.state.all().map((u) => ({
         userId: u.userId,
@@ -1225,12 +1234,12 @@ export class WeChatDSHBridge {
 
   /**
    * Message-source marker for one session, consulted by the global
-   * `dsh-wechat-surface` prompt section at assembly time. "wechat" means
-   * the most recent user message came from WeChat (the WeChat prompt is
+   * `dsh-dingtalk-surface` prompt section at assembly time. "dingtalk" means
+   * the most recent user message came from DingTalk (the DingTalk prompt is
    * shown); "gui" (or undefined) means it did not (the prompt is hidden).
    * Stale markers are dropped lazily.
    */
-  surfaceSourceFor(sessionId: string): "wechat" | "gui" | undefined {
+  surfaceSourceFor(sessionId: string): "dingtalk" | "gui" | undefined {
     const entry = this.sourceBySession.get(sessionId);
     if (!entry) return undefined;
     if (Date.now() - entry.at > SURFACE_TTL_MS) {
@@ -1240,8 +1249,8 @@ export class WeChatDSHBridge {
     return entry.source;
   }
 
-  /** Remember one WeChat-injected message id for echo matching. */
-  private markWechatMessage(messageId: string): void {
+  /** Remember one DingTalk-injected message id for echo matching. */
+  private markDingTalkMessage(messageId: string): void {
     const at = Date.now();
     // One-shot mark + its release timer armed in the SAME block, so "every
     // mark expires" is assertable by construction: the mark is consumed by
@@ -1249,10 +1258,10 @@ export class WeChatDSHBridge {
     // it here. The cap below is the hard ceiling above that soft TTL — the
     // timer alone cannot bound a burst of messages the agent never claims.
     const timer = setTimeout(() => {
-      if (this.wechatMessageIds.get(messageId) === at) this.wechatMessageIds.delete(messageId);
-    }, WECHAT_MSG_ID_TTL_MS);
+      if (this.dingTalkMessageIds.get(messageId) === at) this.dingTalkMessageIds.delete(messageId);
+    }, DINGTALK_MSG_ID_TTL_MS);
     timer.unref?.();
-    this.boundedSet(this.wechatMessageIds, messageId, at, WECHAT_MSG_IDS_MAX, "wechatMessageIds");
+    this.boundedSet(this.dingTalkMessageIds, messageId, at, DINGTALK_MSG_IDS_MAX, "dingTalkMessageIds");
   }
 
   /**
@@ -1274,163 +1283,188 @@ export class WeChatDSHBridge {
     }
   }
 
-  /** Record that the last user message in `sessionId` came from WeChat. */
-  private markSessionSource(sessionId: string, source: "wechat" | "gui"): void {
+  /** Record that the last user message in `sessionId` came from DingTalk. */
+  private markSessionSource(sessionId: string, source: "dingtalk" | "gui"): void {
     this.sourceBySession.set(sessionId, { source, at: Date.now() });
   }
 
-  // ─── Typing indicator (iLink sendtyping) ───
-  //
-  // When the agent starts processing a WeChat-bound turn, push a native
-  // "正在输入" status to the WeChat client; refresh it periodically so the
-  // client does not auto-hide it; clear it on turn end, agent error, or
-  // plugin stop. There is NO safety timeout — the indicator mirrors
-  // agent.status exactly and stays on as long as the turn is running,
-  // even through assistant text, tool calls, and approval/question card
-  // waits.
-  //
-  // WeChat iLink requires a fresh typing_ticket per sendtyping call; we
-  // fetch it lazily via /ilink/bot/getconfig and cache it for 5 minutes.
-  // All iLink calls are best-effort: a failed sendtyping never breaks the
-  // message-reply path.
-
-  /**
-   * Resolve a usable typing_ticket for the given user, caching the result
-   * for `TYPING_TICKET_TTL_MS`. Returns undefined when the bot is not
-   * logged in or the iLink call fails (caller treats this as "skip").
-   */
-  /** Bot can talk to WeChat: logged in and the gateway has not rejected the session. */
+  /** Can talk to DingTalk: credentials exist and were not rejected. */
   private botReady(): boolean {
-    return this.token !== null && !this.tokenInvalid;
+    return this.credentials !== null && !this.credentialsRejected;
   }
 
-  private markTokenInvalid(): void {
-    if (this.tokenInvalid) return;
-    this.tokenInvalid = true;
-    this.log("-14 session timeout: park outbound until recover (messages and cards)");
+  /** The long connection dropped; outbound is parked until it returns. */
+  private markStreamDown(reason: string): void {
+    if (this.streamDown) return;
+    this.streamDown = true;
+    this.log(`DingTalk Stream 断开（${reason}）：消息暂存，恢复后自动补发`);
   }
 
-  private markTokenRecovered(): void {
-    if (this.tokenGiveUp) {
-      this.log("-14 recovered after give-up; parked outbound already discarded");
-      this.tokenInvalid = false;
-      this.tokenGiveUp = false;
-      return;
-    }
-    if (!this.tokenInvalid) return;
-    this.tokenInvalid = false;
-    this.log("-14 recovered; flushing parked outbound");
+  private markStreamUp(): void {
+    if (!this.streamDown) return;
+    this.streamDown = false;
+    this.log("DingTalk Stream 已恢复；补发暂存消息");
     void this.flushParkedAfterRecover();
   }
 
-  private markTokenGiveUp(): void {
-    if (this.tokenGiveUp) return;
-    this.tokenGiveUp = true;
-    this.log("-14 recovery failed; re-scan required — discarding parked outbound");
-    this.discardQueuedOutbound("session-timeout-give-up");
+  /**
+   * DingTalk refused the credentials. Retrying cannot help, so the parked
+   * queue is dropped with a loud line and the settings page shows the failure.
+   */
+  private markCredentialsRejected(reason: string): void {
+    if (this.credentialsRejected) return;
+    this.credentialsRejected = true;
+    this.log(`DingTalk 凭据被拒绝（${reason}）：丢弃暂存消息，请在设置页更新 AppKey/AppSecret`);
+    this.discardQueuedOutbound("credentials-rejected");
   }
 
-  private dropOutboundReason(): "missing" | "invalid" | "give-up" | null {
-    if (this.token === null) return "missing";
-    if (this.tokenGiveUp) return "give-up";
-    if (this.tokenInvalid) return "invalid";
+  private dropOutboundReason(): "missing" | "rejected" | "down" | null {
+    if (this.credentials === null) return "missing";
+    if (this.credentialsRejected) return "rejected";
+    if (this.streamDown) return "down";
     return null;
   }
 
   private logDropOutbound(preview: string): void {
     const reason = this.dropOutboundReason();
-    if (reason === "give-up") {
-      this.log(`drop outbound (bot token invalid, re-scan required): ${preview}`);
-    } else if (reason === "invalid") {
-      this.log(`park outbound (-14 recovering): ${preview}`);
+    if (reason === "rejected") {
+      this.log(`drop outbound（钉钉凭据被拒绝）: ${preview}`);
+    } else if (reason === "down") {
+      this.log(`park outbound（Stream 断开）: ${preview}`);
     } else {
-      this.log(`drop outbound (bot token missing): ${preview}`);
+      this.log(`drop outbound（未配置钉钉凭据）: ${preview}`);
     }
   }
 
-  private async getTypingTicket(userId: string, contextToken: string | undefined): Promise<string | undefined> {
-    const cached = this.typingTickets.get(userId);
-    if (cached && cached.expiresAt > Date.now()) return cached.ticket;
-    const token = this.token;
-    if (!token || this.tokenInvalid) return undefined;
-    try {
-      const resp = await apiGetConfig({
-        baseUrl: token.baseUrl,
-        token: token.token,
-        ilinkUserId: userId,
-        contextToken,
-        abortSignal: this.disposeAbort.signal,
-      });
-      if (!resp.typing_ticket) return undefined;
-      this.typingTickets.set(userId, {
-        ticket: resp.typing_ticket,
-        expiresAt: Date.now() + TYPING_TICKET_TTL_MS,
-      });
-      return resp.typing_ticket;
-    } catch (err) {
-      if (this.disposeAbort.signal.aborted) return undefined;
-      this.log(`getconfig for typing_ticket failed: ${String(err)}`);
-      return undefined;
-    }
+  // ─── Turn surface: thinking reaction + streaming AI card ───
+  //
+  // DingTalk has no "正在输入" primitive. Two things replace it:
+  //
+  //   - a 🤔 reaction on the user's own message (instant, tiny, retractable);
+  //   - one AI card per turn, streamed with the work steps and finalised with
+  //     the complete answer.
+  //
+  // Both are best-effort: a failed reaction, or a card that cannot be created,
+  // degrades to plain messages — never to a lost answer.
+
+  /** Whether AI-card delivery is on and possible right now. */
+  private cardsEnabled(): boolean {
+    return this.config.cardStreaming && this.credentials !== null && !this.credentialsRejected;
+  }
+
+  /** Route a streamed card to the bound peer. */
+  private cardTarget(): { type: "user"; userId: string } | undefined {
+    const userId = this.replyTarget?.userId ?? this.peerUserId ?? undefined;
+    return userId ? { type: "user", userId } : undefined;
   }
 
   /**
-   * Best-effort iLink sendtyping call. Swallows all errors so a transient
-   * iLink failure never breaks the surrounding message flow.
+   * Add or recall the 🤔 reaction on the message that started the turn.
+   * Swallows every failure: a status emoji is never worth an error path.
    */
-  private async sendTypingStatus(userId: string, status: 1 | 2): Promise<void> {
-    const token = this.token;
-    if (!token || this.tokenInvalid) return;
-    if (this.disposeAbort.signal.aborted) return;
-    const ticket = await this.getTypingTicket(userId, this.wireContextToken ?? undefined);
-    if (!ticket) return;
-    const still = this.token;
-    if (!still || this.tokenInvalid || this.disposeAbort.signal.aborted) return;
+  private async setReaction(userId: string, on: boolean): Promise<void> {
+    const credentials = this.credentials;
+    if (!credentials || this.credentialsRejected || this.disposeAbort.signal.aborted) return;
     try {
-      await apiSendTyping({
-        baseUrl: still.baseUrl,
-        token: still.token,
-        body: { ilink_user_id: userId, typing_ticket: ticket, status },
-        abortSignal: this.disposeAbort.signal,
+      if (on) {
+        const target = this.replyTarget;
+        if (!target?.messageId) return;
+        this.reactions.set(userId, { messageId: target.messageId, conversationId: target.conversationId });
+        await this.api.addReaction({
+          credentials,
+          robotCode: credentials.robotCode,
+          messageId: target.messageId,
+          conversationId: target.conversationId,
+          reactionName: REACTION_THINKING_NAME,
+          signal: this.disposeAbort.signal,
+        });
+        return;
+      }
+      const active = this.reactions.get(userId);
+      if (!active) return;
+      this.reactions.delete(userId);
+      await this.api.recallReaction({
+        credentials,
+        robotCode: credentials.robotCode,
+        messageId: active.messageId,
+        conversationId: active.conversationId,
+        reactionName: REACTION_THINKING_NAME,
+        signal: this.disposeAbort.signal,
       });
-    } catch (err) {
+    } catch (error) {
       if (this.disposeAbort.signal.aborted) return;
-      this.log(`sendtyping(${status}) failed: ${String(err)}`);
+      this.log(`DingTalk reaction failed: ${String(error)}`);
     }
   }
 
   /**
-   * Fire a typing call without awaiting it, but keep the promise so dispose
-   * can wait for (or cut) it. A "正在输入" refresh must never delay a turn;
-   * the CANCEL that runs from `stopIlink` must not outlive the plugin either —
-   * an in-flight request is a live socket plus a ref'd request timer, and the
-   * host only lets the process drain once nothing is left.
+   * Append one line of turn output to the turn's card, creating the card on
+   * first use. Returns `false` when the caller must send plain text instead
+   * (cards disabled, or this turn's card already failed).
    */
-  private startTypingSend(userId: string, status: 1 | 2): void {
-    const task = this.sendTypingStatus(userId, status);
-    this.typingSends.add(task);
-    void task.finally(() => this.typingSends.delete(task));
+  private pushCardText(userId: string, text: string): boolean {
+    const card = this.turnCards.get(userId);
+    if (!card || card.disabled) return false;
+    const body = text.trim();
+    if (!body) return true;
+    card.body.push(body);
+    const full = card.body.join("\n\n");
+    if (!card.stream) {
+      const credentials = this.credentials;
+      const target = this.cardTarget();
+      if (!credentials || !target) return false;
+      const stream = new DingTalkCardStream({
+        api: this.api,
+        credentials,
+        robotCode: credentials.robotCode,
+        cardTemplateId: credentials.cardTemplateId,
+        target,
+        logger: console,
+        signal: this.disposeAbort.signal,
+      });
+      card.stream = stream;
+      void stream.start(full).then((started) => {
+        if (started) {
+          // Use the LATEST accumulated body: pushes that arrived while the
+          // card was being created were dropped by the stream (it only accepts
+          // updates once active).
+          stream.push(card.body.join("\n\n"));
+          return;
+        }
+        // Creation failed: this turn falls back to ordinary messages, and the
+        // text already accumulated in the card body must still reach the user.
+        card.disabled = true;
+        card.stream = null;
+        card.body = [];
+        void this.sendReply(userId, full).catch(() => undefined);
+      }).catch(() => {
+        card.disabled = true;
+        card.stream = null;
+      });
+      return true;
+    }
+    card.stream.push(full);
+    return true;
   }
 
   /**
-   * Wait (bounded) for the typing calls already in flight, so the CANCEL fired
-   * by `stopIlink` usually reaches WeChat. Callers then abort
-   * {@link disposeAbort} to cut whatever is still hanging.
+   * Close the turn's card. `turn-end` finalises it with the accumulated body;
+   * every other reason (agent error, /stop, superseded session, plugin stop)
+   * closes it with an explicit terminal state so no spinner is left behind.
    */
-  private async settleTypingSends(budgetMs = TYPING_DISPOSE_BUDGET_MS): Promise<void> {
-    if (this.typingSends.size === 0) return;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        Promise.all([...this.typingSends]).then(() => undefined),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, budgetMs);
-          timer.unref?.();
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+  private finishTurnCard(userId: string, reason: string): void {
+    const card = this.turnCards.get(userId);
+    if (!card) return;
+    if (card.ceiling) clearTimeout(card.ceiling);
+    this.turnCards.delete(userId);
+    const stream = card.stream;
+    if (!stream) return;
+    const body = card.body.join("\n\n");
+    if (reason === "turn-end" && body) {
+      void stream.finish(body).catch(() => undefined);
+      return;
     }
+    void stream.fail(body ? `${body}\n\n${CARD_CLOSED_TEXT}` : CARD_CLOSED_TEXT).catch(() => undefined);
   }
 
   /**
@@ -1449,78 +1483,78 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Show the typing indicator for `userId` on the bound session. Idempotent:
-   * a second call while the indicator is already active is a no-op. Starts
-   * a periodic refresh (`TYPING_KEEPALIVE_MS`) so the WeChat client does
-   * not auto-hide the indicator during long turns, and a safety timer
-   * (`TYPING_SAFETY_TIMEOUT_MS`) refreshed on every keepalive tick so a
-   * stuck keepalive loop doesn't leave a phantom "正在输入" forever. The
-   * indicator is removed by `endTyping` on turn end, agent error, plugin
-   * stop, or (as a safety net) when the keepalive loop itself stops.
+   * Open the turn surface for `userId`: a pending card (created lazily on the
+   * first output) plus the 🤔 reaction.
+   *
+   * Idempotent within a turn; a session switch closes the previous card first
+   * so two turns never share one card.
    */
   private beginTyping(userId: string, sessionId: string): void {
-    if (this.typingActive.has(userId)) return;
-    // The safety timer lives in a mutable holder so each keepalive tick can
-    // clearTimeout(holder.current) + install a new one, and `endTyping` still
-    // reaches the LIVE handle through the same box. Both timers are `unref`'d:
-    // an indicator is cosmetic, so it must never be the reason a shutting-down
-    // host process stays alive.
-    const safety = {
-      current: setTimeout(() => {
-        this.endTyping(userId, "safety-timeout");
-      }, TYPING_SAFETY_TIMEOUT_MS),
-    };
-    safety.current.unref?.();
-    const refreshSafetyTimer = (): void => {
-      clearTimeout(safety.current);
-      safety.current = setTimeout(() => {
-        this.endTyping(userId, "safety-timeout");
-      }, TYPING_SAFETY_TIMEOUT_MS);
-      safety.current.unref?.();
-    };
-    const keepAliveTimer = setInterval(() => {
-      this.startTypingSend(userId, TypingStatus.TYPING);
-      refreshSafetyTimer();
-    }, TYPING_KEEPALIVE_MS);
-    keepAliveTimer.unref?.();
-    this.typingActive.set(userId, {
+    const existing = this.turnCards.get(userId);
+    if (existing) {
+      if (existing.sessionId !== sessionId) {
+        this.finishTurnCard(userId, "superseded");
+        this.openTurnCard(userId, sessionId);
+      }
+      return;
+    }
+    this.openTurnCard(userId, sessionId);
+  }
+
+  /** Create the turn's card slot and arm its liveness ceiling. */
+  private openTurnCard(userId: string, sessionId: string): void {
+    const ceiling = setTimeout(() => {
+      this.endTyping(userId, "card-ceiling");
+    }, CARD_MAX_OPEN_MS);
+    ceiling.unref?.();
+    this.turnCards.set(userId, {
       sessionId,
-      startedAt: Date.now(),
-      keepAliveTimer,
-      safety,
+      body: [],
+      stream: null,
+      disabled: !this.cardsEnabled(),
+      ceiling,
     });
-    this.startTypingSend(userId, TypingStatus.TYPING);
+    void this.setReaction(userId, true);
   }
 
   /**
-   * Clear the typing indicator for `userId`. Idempotent: no-op when nothing
-   * is active. `reason` names the call site (safety-timeout / plugin-stop /
-   * turn-end, …) and is not logged.
+   * Close the turn surface. `reason` names the call site (turn-end /
+   * agent-error / plugin-stop) and decides whether the card is finalised as a
+   * success or closed as an interruption.
    */
-  private endTyping(userId: string, _reason: string): void {
-    const active = this.typingActive.get(userId);
-    if (!active) return;
-    clearInterval(active.keepAliveTimer);
-    clearTimeout(active.safety.current);
-    this.typingActive.delete(userId);
-    this.startTypingSend(userId, TypingStatus.CANCEL);
+  private endTyping(userId: string, reason: string): void {
+    this.finishTurnCard(userId, reason);
+    void this.setReaction(userId, false);
   }
 
-  /** Start the bridge: resume with a stored token or begin QR login. */
+  /** Start the bridge: load the credentials and open the Stream connection. */
   async start(): Promise<void> {
-    this.token = loadToken(this.config.storageDir);
-    this.tokenInvalid = false;
-    this.tokenGiveUp = false;
-    probeTeardown(this.config.storageDir, "start", { loggedIn: this.token !== null });
-    if (this.token) {
+    this.credentials = this.resolveCredentials();
+    this.credentialsRejected = false;
+    this.streamDown = false;
+    probeTeardown(this.config.storageDir, "start", { hasCredentials: this.credentials !== null });
+    if (this.credentials) {
       this.lockPeerFromState();
-      this.loginState = { phase: "logged-in", botId: this.token.accountId };
-      await this.startMonitor();
-    } else {
-      // No bot token: the next QR login may be a different WeChat account.
-      this.resetPeerBinding("start-without-token");
-      void this.startLoginFlow();
+      await this.startStream();
+      return;
     }
+    this.resetPeerBinding("start-without-credentials");
+    this.connectionState = { phase: "waiting-credentials" };
+    this.log(
+      "未配置钉钉凭据：请在 设置 → DingTalk 填写 AppKey/AppSecret（也可用 "
+      + "DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET 环境变量）",
+    );
+  }
+
+  /** Resolve credentials (environment first, then the private file). */
+  private resolveCredentials(): DingTalkCredentials | null {
+    const resolved: ResolvedCredentials | undefined = loadCredentials(this.config.storageDir);
+    if (!resolved) {
+      this.credentialsSource = null;
+      return null;
+    }
+    this.credentialsSource = resolved.source;
+    return resolved.credentials;
   }
 
   /** First persisted user is the single peer (legacy multi-user files keep only the first). */
@@ -1530,10 +1564,10 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Plugin dispose: stop the iLink monitor AND abandon pending WeChat
-   * waterfall waiters. WeChat reconnect/logout must NOT use this — they
-   * only bounce the gateway long-poll (`stopIlink`). Host answerers stay
-   * registered for the plugin lifetime and survive QR re-login.
+   * Plugin dispose: stop the Stream connection AND abandon pending DingTalk
+   * waterfall waiters. A reconnect must NOT use this — it only bounces the
+   * long connection ({@link stopStream}). Host answerers stay registered for
+   * the plugin lifetime and survive a credential change.
    */
   async stop(): Promise<void> {
     // Idempotent: the plugin parks this on `ctx.effect` AND returns it, and a
@@ -1546,31 +1580,15 @@ export class WeChatDSHBridge {
   private async disposeOnce(): Promise<void> {
     const disposeStartedAt = Date.now();
     probeTeardown(this.config.storageDir, "dispose:enter", {
-      monitorRunning: this.monitorRunning,
-      monitorTask: this.monitorTask !== null,
-      typing: this.typingActive.size,
-      typingSends: this.typingSends.size,
-      loginFlow: this.loginAbort !== null,
+      streamRunning: this.streamRunning,
+      streamTask: this.streamTask !== null,
+      turnCards: this.turnCards.size,
     });
-    // A QR scan poll is not a plugin-lifetime task: `login()` would otherwise
-    // keep asking the gateway every 1.5 s for up to 5 minutes after dispose,
-    // with a ref'd timer and an open socket each round.
-    this.stopLoginFlow();
-    this.stopIlink("plugin-stop");
-    // The CANCEL above is best-effort and fire-and-forget; give it a short
-    // window to leave, then cut it. Nothing here may outlive dispose: the host
-    // drains its event loop only once no socket or timer is left.
-    await this.settleTypingSends();
-    if (!this.disposeAbort.signal.aborted) this.disposeAbort.abort();
-    probeTeardown(this.config.storageDir, "dispose:ilink-stopped", {
-      monitorTask: this.monitorTask !== null,
-      typingSends: this.typingSends.size,
-    });
+    this.stopStream("plugin-stop");
     // Deliver what 打字合并 is holding BEFORE `stopInteraction()`: the merged
     // batch is forwarded through `forwardToAgent`, which aborts as soon as the
     // interaction is marked stopped — flushing afterwards would silently
-    // discard the user's own words. Same rule as the 极简模式 flush below: the
-    // peer is not changing, so already-produced input is delivered.
+    // discard the user's own words.
     await this.flushAllMergedText("dispose");
     this.stopInteraction();
     this.processes.clear();
@@ -1579,106 +1597,118 @@ export class WeChatDSHBridge {
     this.conciseBuffers.clear();
     this.seenOutputEvents.clear();
     this.outboundGeneration++;
-    // A hold is a conclusion the agent ALREADY produced. Plugin dispose /
-    // host shutdown is not a rebind: the peer is still the same WeChat user
-    // and the answer is still wanted, so it is delivered rather than
-    // destroyed. This runs BEFORE `monitorTask` is awaited, while the token
-    // and the gateway cursors are still live.
-    //
-    // The contrast is `resetPeerBinding()` / `discardQueuedOutbound()`
-    // (logout, re-login, peer re-bind): there the identity is changing, so a
-    // held conclusion belongs to a peer we no longer serve and must NOT be
-    // delivered to whoever binds next.
-    //
-    // `flushPendingFinal` already swallows a send failure per session, so a
-    // broken gateway cannot turn dispose into a rejection.
+    // A hold is a conclusion the agent ALREADY produced. Plugin dispose / host
+    // shutdown is not a rebind: the peer is still the same DingTalk user and
+    // the answer is still wanted, so it is delivered rather than destroyed.
     await this.flushAllPendingFinal("dispose");
-    await this.monitorTask;
+    await this.streamTask;
+    // Anything still in flight is cosmetic (reaction recall, card close).
+    if (!this.disposeAbort.signal.aborted) this.disposeAbort.abort();
     // Release the audit descriptor last: everything above can still record.
     this.audit.close();
-    // What the host will now wait on. Anything ref'd here keeps the process
-    // alive past the 10 s graceful window and fails an in-app update.
     probeTeardown(this.config.storageDir, "dispose:exit", {
       elapsedMs: Date.now() - disposeStartedAt,
-      monitorTask: this.monitorTask !== null,
+      streamTask: this.streamTask !== null,
     });
   }
 
-  /** Stop the WeChat long-poll and typing indicators; leave Host answerers running. */
-  private stopIlink(typingReason: string): void {
-    this.monitorAbort?.abort();
-    this.monitorAbort = null;
-    this.monitorRunning = false;
-    for (const userId of [...this.typingActive.keys()]) {
-      this.endTyping(userId, typingReason);
+  /** Close the long connection; Host answerers stay running. */
+  private stopStream(reason: string): void {
+    this.streamAbort?.abort();
+    this.streamAbort = null;
+    this.streamRunning = false;
+    const client = this.streamClient;
+    this.streamClient = null;
+    if (client) void client.stop().catch(() => undefined);
+    for (const userId of [...this.turnCards.keys()]) {
+      this.endTyping(userId, reason);
     }
   }
 
   /**
-   * Restart the iLink long-poll with the current token (or begin QR login
-   * when no token exists). Used after gateway config changes, not as a
-   * user-facing "reconnect" action — that duplicated 重新扫码.
+   * Reconnect with the stored credentials. Used after a credential change or
+   * a network outage — not a user-facing "re-login" (there is no scan step).
    */
   async reconnect(): Promise<{ ok: boolean; message: string }> {
-    this.stopIlink("reconnect");
-    this.token = loadToken(this.config.storageDir);
-    this.tokenInvalid = false;
-    this.tokenGiveUp = false;
-    if (this.token) {
-      this.lockPeerFromState();
-      this.loginState = { phase: "logged-in", botId: this.token.accountId };
-      await this.startMonitor();
-      return { ok: true, message: `已重连 (Bot: ${this.token.accountId})` };
+    this.stopStream("reconnect");
+    this.api.clearAccessToken();
+    this.credentials = this.resolveCredentials();
+    this.credentialsRejected = false;
+    this.streamDown = false;
+    if (!this.credentials) {
+      this.connectionState = { phase: "waiting-credentials" };
+      return { ok: false, message: "未配置钉钉凭据：请填写 AppKey/AppSecret 与 RobotCode" };
     }
-    this.resetPeerBinding("reconnect-without-token");
-    void this.startLoginFlow();
-    return { ok: true, message: "未找到登录令牌，已开始扫码登录" };
+    this.lockPeerFromState();
+    await this.startStream();
+    if (this.connectionState.phase === "failed" || this.credentialsRejected) {
+      return {
+        ok: false,
+        message: `连接钉钉失败：${this.connectionState.error ?? "未知错误"}（AppKey: ${maskCredentials(this.credentials.clientId)}）`,
+      };
+    }
+    return { ok: true, message: `已重新连接钉钉（AppKey: ${maskCredentials(this.credentials.clientId)}）` };
   }
 
-  /**
-   * Force re-login: drop the stored token and start a fresh QR flow.
-   */
+  /** Backwards-compatible alias for the settings page's "重新连接" button. */
   async relogin(): Promise<{ ok: boolean; message: string }> {
-    this.stopIlink("relogin");
-    this.deleteToken();
-    this.token = null;
-    this.tokenInvalid = false;
-    this.tokenGiveUp = false;
-    this.loginState = { phase: "idle" };
-    this.discardQueuedOutbound("relogin");
-    this.resetPeerBinding("relogin");
-    void this.startLoginFlow();
-    return { ok: true, message: "已开始重新扫码登录" };
+    return this.reconnect();
   }
 
-  /** Log out: stop the monitor and remove the stored token. */
+  /** Log out: stop the connection and forget the stored credentials. */
   async logout(): Promise<{ ok: boolean; message: string }> {
-    // A scan poll in flight would log the account straight back in after the
-    // user asked to log out.
-    this.stopLoginFlow();
-    this.stopIlink("logout");
-    this.deleteToken();
-    this.token = null;
-    this.tokenInvalid = false;
-    this.tokenGiveUp = false;
-    this.loginState = { phase: "idle" };
+    this.stopStream("logout");
+    clearCredentials(this.config.storageDir);
+    this.credentials = null;
+    this.credentialsSource = null;
+    this.credentialsRejected = false;
+    this.streamDown = false;
+    this.connectionState = { phase: "waiting-credentials" };
+    this.api.clearAccessToken();
     this.discardQueuedOutbound("logout");
     this.resetPeerBinding("logout");
-    return { ok: true, message: "已退出登录" };
+    return { ok: true, message: "已清除钉钉凭据" };
   }
 
   /**
-   * A new QR login is a new bot session. Forget the previous WeChat peer
-   * (memory + `state.json`) and the old long-poll cursor, otherwise the
-   * first inbound from a different account is dropped as
-   * `ignore inbound … (single-user peer is <old>)`.
+   * Persist new credentials and reconnect. An empty `clientSecret` keeps the
+   * stored one, so the form can resubmit the AppKey / RobotCode without ever
+   * being shown the secret again.
+   */
+  async updateCredentials(input: {
+    clientId?: string;
+    clientSecret?: string;
+    robotCode?: string;
+    cardTemplateId?: string;
+  }): Promise<{ ok: boolean; message: string; credentials: ReturnType<typeof publicCredentialView> }> {
+    const saved = saveCredentials(this.config.storageDir, input);
+    if (!saved) {
+      return {
+        ok: false,
+        message: "需要 AppKey 和 AppSecret（AppSecret 为空时会沿用已保存的值）",
+        credentials: publicCredentialView(this.config.storageDir),
+      };
+    }
+    this.api.clearAccessToken();
+    const result = await this.reconnect();
+    return {
+      ok: result.ok,
+      message: result.ok ? "凭据已保存，正在连接钉钉" : result.message,
+      credentials: publicCredentialView(this.config.storageDir),
+    };
+  }
+
+  /**
+   * A credential change is a new bot identity. Forget the previous DingTalk
+   * peer (memory + `state.json`) so the first inbound from a different sender
+   * is not dropped as "single-user peer is <old>".
    */
   private resetPeerBinding(reason: string): void {
     const previous = this.peerUserId ?? this.state.all()[0]?.userId;
     this.peerUserId = null;
     this.seenInbound.clear();
-    this.wireContextToken = null;
-    this.typingTickets.clear();
+    this.replyTarget = null;
+    this.reactions.clear();
     this.pendingQuestions.clear();
     this.pendingApprovals.clear();
     this.pushedCardRpcIds.clear();
@@ -1693,20 +1723,14 @@ export class WeChatDSHBridge {
     } catch (err) {
       this.log(`failed to clear persisted users on ${reason}: ${String(err)}`);
     }
-    try {
-      clearSyncBuf(this.config.storageDir);
-    } catch (err) {
-      this.log(`failed to clear sync buf on ${reason}: ${String(err)}`);
-    }
     if (previous) {
-      this.log(`reset single-user peer ${previous} on ${reason}; next inbound WeChat user becomes the peer`);
+      this.log(`reset single-user peer ${previous} on ${reason}; next inbound DingTalk user becomes the peer`);
     }
   }
 
   /**
-   * Drop every not-yet-sent WeChat payload. Logout / re-login must not
-   * keep GUI replies from the logged-out window and then flush them on
-   * the next inbound ping.
+   * Drop every not-yet-sent payload. Logout / credential change must not keep
+   * replies from the previous identity and flush them to the next one.
    */
   private discardQueuedOutbound(reason: string): void {
     this.outboundGeneration++;
@@ -1717,7 +1741,6 @@ export class WeChatDSHBridge {
     const parked = this.outboundCache.length;
     this.outboundCache = [];
     this.cacheNoticeSent = false;
-    this.wechatMsgCount = 0;
     this.conciseBuffers.clear();
     this.dropMergedText();
     this.dropAllPendingRefs();
@@ -1728,110 +1751,118 @@ export class WeChatDSHBridge {
     }
   }
 
-  private deleteToken(): void {
-    try {
-      const tokenPath = path.join(this.config.storageDir, "auth", "token.json");
-      if (fs.existsSync(tokenPath)) fs.unlinkSync(tokenPath);
-    } catch {
-      // best effort
-    }
-  }
-
-  /**
-   * Stop an in-progress QR scan poll. Safe to call when none is running.
-   *
-   * `login()` waits up to 5 minutes for a scan, so it is a plugin-lifetime
-   * task like the long poll and needs the same cancellation: `stop()` must
-   * leave nothing behind, and a re-login starts a fresh flow whose predecessor
-   * would otherwise keep polling the old QR code forever.
-   */
-  private stopLoginFlow(): void {
-    this.loginAbort?.abort();
-    this.loginAbort = null;
-  }
-
-  private async startLoginFlow(): Promise<void> {
-    this.stopLoginFlow();
-    const abort = new AbortController();
-    this.loginAbort = abort;
-    try {
-      this.loginState = { phase: "waiting-qr" };
-      const token = await login({
-        baseUrl: this.config.baseUrl,
-        botType: this.config.botType,
-        storageDir: this.config.storageDir,
-        abortSignal: abort.signal,
-        log: (msg) => console.log(`[dsh-wechat] ${msg}`),
-        renderQrUrl: (url) => {
-          this.loginState = { ...this.loginState, phase: "waiting-qr", qrUrl: url };
-          // Always log the URL: the web page at /wechat/qr is the primary
-          // viewer, but a terminal user can open the link directly.
-          console.log(`[dsh-wechat] QR URL: ${url}`);
-        },
-      });
-      this.token = token;
-      this.tokenInvalid = false;
-      this.tokenGiveUp = false;
-      this.loginState = { phase: "logged-in", botId: token.accountId };
-      await this.startMonitor();
-    } catch (err) {
-      // A cancelled flow is a normal shutdown / re-login, not a failure: the
-      // page must not flash "登录失败" because the app is quitting.
-      if (abort.signal.aborted) {
-        this.loginState = { phase: "idle" };
-        return;
-      }
-      this.loginState = { phase: "failed", error: String(err) };
-      console.error(`[dsh-wechat] login failed: ${String(err)}`);
-    } finally {
-      if (this.loginAbort === abort) this.loginAbort = null;
-    }
-  }
-
-  private async startMonitor(): Promise<void> {
-    if (this.monitorRunning || !this.token || this.interactionStopped) return;
+  /** Open (or re-open) the DingTalk Stream connection. */
+  private async startStream(): Promise<void> {
+    if (this.streamRunning || !this.credentials || this.interactionStopped) return;
     // Reconnect must wait for the cancelled run to finish. Check again after
     // awaiting: another caller may already have started the replacement.
-    await this.monitorTask;
-    if (this.monitorRunning || !this.token || this.interactionStopped) return;
-    this.monitorRunning = true;
+    await this.streamTask;
+    if (this.streamRunning || !this.credentials || this.interactionStopped) return;
+    this.streamRunning = true;
     const abort = new AbortController();
-    this.monitorAbort = abort;
-    const task = startMonitor({
-      baseUrl: this.token.baseUrl,
-      token: this.token.token,
-      storageDir: this.config.storageDir,
-      abortSignal: abort.signal,
-      log: (msg) => console.log(`[dsh-wechat] ${msg}`),
-      onMessage: (msg) => {
-        if (abort.signal.aborted || this.monitorAbort !== abort || this.interactionStopped) return;
-        this.handleMessage(msg).catch((err) => {
-          console.error(`[dsh-wechat] handleMessage error: ${String(err)}`);
+    this.streamAbort = abort;
+    const credentials = this.credentials;
+    this.connectionState = {
+      phase: "connecting",
+      clientId: credentials.clientId,
+      robotCode: credentials.robotCode,
+    };
+    const client = new DingTalkStream({
+      credentials,
+      signal: abort.signal,
+      logger: console,
+      onFrame: (frame) => this.debugLog("stream-frame", frame as unknown as Record<string, unknown>),
+      onStateChange: (status) => {
+        if (this.streamAbort !== abort) return;
+        this.connectionState = {
+          phase: status.state === "connected" ? "connected" : "connecting",
+          clientId: credentials.clientId,
+          robotCode: credentials.robotCode,
+          ...(status.lastError ? { error: status.lastError } : {}),
+          stream: status,
+        };
+        if (status.state === "connected") {
+          this.markStreamUp();
+        } else if (status.state === "reconnecting") {
+          this.markStreamDown("stream-dropped");
+        }
+      },
+      onMessage: (payload) => {
+        if (abort.signal.aborted || this.streamAbort !== abort || this.interactionStopped) {
+          this.debugLog("callback-dropped", {
+            reason: abort.signal.aborted ? "aborted" : this.streamAbort !== abort ? "stale-connection" : "stopped",
+          });
+          return;
+        }
+        const message = normalizeRobotCallback(payload);
+        if (!message) {
+          this.log("ignore inbound DingTalk callback: no usable sender/message id");
+          this.debugLog("callback-unusable", {
+            keys: payload && typeof payload === "object" ? Object.keys(payload as object).slice(0, 40) : [],
+          });
+          return;
+        }
+        this.debugLog("callback-normalized", {
+          id: message.id,
+          sender: maskUserId(message.senderId),
+          hasText: !!message.text,
+          attachment: message.attachment?.kind,
+        });
+        void this.handleMessage(message).catch((err) => {
+          this.debugLog("handle-message-error", { message: maskSecrets(String(err)) });
+          console.error(`[dsh-dingtalk] handleMessage error: ${String(err)}`);
         });
       },
-      onSessionInvalid: () => this.markTokenInvalid(),
-      onSessionRecovered: () => this.markTokenRecovered(),
-      onSessionGiveUp: () => this.markTokenGiveUp(),
-    })
+    });
+    this.streamClient = client;
+    const task = client.start()
+      .then(() => {
+        if (this.streamAbort !== abort) return;
+        this.connectionState = {
+          phase: "connected",
+          clientId: credentials.clientId,
+          robotCode: credentials.robotCode,
+          stream: client.status(),
+        };
+        this.markStreamUp();
+      })
       .catch((err) => {
-        console.error(`[dsh-wechat] monitor stopped: ${String(err)}`);
+        const text = String(err);
+        this.connectionState = {
+          phase: "failed",
+          clientId: credentials.clientId,
+          robotCode: credentials.robotCode,
+          error: maskSecrets(text),
+          stream: client.status(),
+        };
+        if (isAuthError(err) || /401|403|鉴权|appkey|appsecret|credential/i.test(text)) {
+          this.markCredentialsRejected(text);
+        } else {
+          this.markStreamDown("connect-failed");
+        }
+        // A failed start releases the guard so a later reconnect can retry;
+        // a SUCCESSFUL start must keep it — the callbacks arrive long after
+        // start() resolves and are gated on this exact controller.
+        if (this.streamAbort === abort) {
+          this.streamRunning = false;
+          this.streamAbort = null;
+        }
+        console.error(`[dsh-dingtalk] Stream 启动失败: ${maskSecrets(text)}`);
       })
       .finally(() => {
-        if (this.monitorAbort === abort) {
-          this.monitorRunning = false;
-          this.monitorAbort = null;
-        }
-        if (this.monitorTask === task) this.monitorTask = null;
+        if (this.streamTask === task) this.streamTask = null;
       });
-    this.monitorTask = task;
+    this.streamTask = task;
   }
 
   // ─── Config updates (from the settings page) ───
 
   /**
-   * Apply a config patch. Returns the updated editable values. When the
-   * gateway connection fields change while logged in, the monitor is
-   * restarted automatically.
+   * Apply a config patch. Returns the updated editable values.
+   *
+   * The connection itself is not part of this patch: credentials and the
+   * Stream connection are configured separately (`updateCredentials`), so a
+   * settings save never bounces a healthy long connection.
    */
   async updateConfig(patch: Partial<EditableConfig>): Promise<{ config: Record<string, unknown>; message: string }> {
     const before = { ...this.config };
@@ -1839,11 +1870,6 @@ export class WeChatDSHBridge {
     for (const key of changed) {
       (this.config as unknown as Record<string, unknown>)[key] = patch[key];
     }
-    const connectionChanged =
-      (patch.baseUrl !== undefined && patch.baseUrl !== before.baseUrl) ||
-      (patch.cdnBaseUrl !== undefined && patch.cdnBaseUrl !== before.cdnBaseUrl) ||
-      (patch.botType !== undefined && patch.botType !== before.botType);
-
     // Settings-page cwd is the DEFAULT workspace: apply it to users who never
     // explicitly switched workspaces (cwdExplicit unset). Explicit choices
     // made via /workspace or /session switch are preserved.
@@ -1898,11 +1924,6 @@ export class WeChatDSHBridge {
       editable[key] = this.config[key];
     }
 
-    if (connectionChanged && this.token) {
-      void this.reconnect();
-      return { config: editable, message: "配置已保存；网关参数已变更，正在重连…" };
-    }
-
     if (appliedCwd > 0) {
       return { config: editable, message: `配置已保存；工作目录已应用到 ${appliedCwd} 个用户（显式切换过的保留原样）` };
     }
@@ -1936,7 +1957,7 @@ export class WeChatDSHBridge {
 
   // ─── User lookup ───
 
-  /** Resolve the bound WeChat user for a DSH agent id. */
+  /** Resolve the bound DingTalk user for a DSH agent id. */
   userForAgent(agentId: string): UserState | undefined {
     for (const user of this.state.all()) {
       if (user.sessionId === agentId) return user;
@@ -1944,35 +1965,33 @@ export class WeChatDSHBridge {
     return undefined;
   }
 
-  // ─── Inbound: WeChat → DSH ───
+  // ─── Inbound: DingTalk → DSH ───
 
-  private inboundKey(msg: WeixinMessage): string | undefined {
-    const identity = typeof msg.message_id === "number" && Number.isSafeInteger(msg.message_id) && msg.message_id > 0
-      ? `m:${msg.message_id}`
-      : typeof msg.seq === "number" && Number.isSafeInteger(msg.seq) && msg.seq > 0 ? `s:${msg.seq}` : undefined;
-    return identity ? JSON.stringify([msg.from_user_id, identity]) : undefined;
+  private inboundKey(msg: InboundMessage): string | undefined {
+    return msg.id ? JSON.stringify([msg.senderId, msg.id]) : undefined;
   }
 
-  private async handleMessage(msg: WeixinMessage): Promise<void> {
-    if (this.interactionStopped || msg.message_type !== MessageType.USER || msg.group_id || !msg.from_user_id) return;
+  private async handleMessage(msg: InboundMessage): Promise<void> {
+    if (this.interactionStopped || !msg.senderId) return;
+    this.debugLog("handle-message", { id: msg.id, sender: maskUserId(msg.senderId), peer: this.peerUserId ? "set" : "unset" });
     // Inbound allowlist, BEFORE dedupe, budget reset, session creation and any
     // command handling: a rejected sender must not consume a dedupe slot, a
     // session, or an agent turn. An empty list is the historical behaviour
     // (first inbound user becomes the peer), so this is opt-in only.
     const allowed = this.config.allowedUsers;
-    if (allowed.length > 0 && !allowed.some((id) => id === msg.from_user_id)) {
+    if (allowed.length > 0 && !allowed.some((id) => id === msg.senderId)) {
       // Logged, never answered: replying would confirm the bot is live to an
       // unknown sender and spend a gateway message doing it. Both the log line
       // and the audit record carry the MASKED id (S4).
-      this.log(`ignore inbound from ${maskUserId(msg.from_user_id)}: not in allowedUsers`);
+      this.log(`ignore inbound from ${maskUserId(msg.senderId)}: not in allowedUsers`);
       this.audit.record({
         event: "inbound-rejected",
-        user: maskUserId(msg.from_user_id),
+        user: maskUserId(msg.senderId),
         reason: "allowedUsers",
       });
       return;
     }
-    if (this.peerUserId && this.peerUserId !== msg.from_user_id) return;
+    if (this.peerUserId && this.peerUserId !== msg.senderId) return;
     const key = this.inboundKey(msg);
     const now = Date.now();
     for (const [seenKey, at] of this.seenInbound) {
@@ -1996,11 +2015,8 @@ export class WeChatDSHBridge {
     }
   }
 
-  private async processMessage(msg: WeixinMessage): Promise<void> {
-    if (msg.message_type !== MessageType.USER) return;
-    if (msg.group_id) return;
-
-    const userId = msg.from_user_id;
+  private async processMessage(msg: InboundMessage): Promise<void> {
+    const userId = msg.senderId;
     if (!userId) return;
 
     if (this.peerUserId && this.peerUserId !== userId) {
@@ -2008,15 +2024,16 @@ export class WeChatDSHBridge {
       return;
     }
     if (!this.peerUserId) this.peerUserId = userId;
-    if (typeof msg.context_token === "string" && msg.context_token) {
-      this.wireContextToken = msg.context_token;
-    }
-
-    // Any incoming message from the one peer opens a fresh gateway window.
-    this.wechatMsgCount = 0;
+    // Every inbound message carries its own reply route (session webhook +
+    // staff id). Replacing it here is what lets a long turn still reply after
+    // the previous webhook expired.
+    this.replyTarget = msg.target;
     this.cacheNoticeSent = false;
 
     const user = this.ensureBoundUser(userId);
+    this.state.update(user.userId, { lastInboundAt: Date.now() });
+    this.auditLastInboundAt = Date.now();
+    this.debugLog("user-bound", { sender: maskUserId(userId), session: user.sessionId || "(new)" });
     this.persistOutboundState(userId);
     // S3 one-time notice: the allowlist was seeded on upgrade, and the peer
     // should learn about it exactly once (see `notifyAllowlistSeed`).
@@ -2024,7 +2041,7 @@ export class WeChatDSHBridge {
 
     // Pull text once so both the card handler and the slash command
     // bypass check see the same input.
-    const text = extractText(msg.item_list);
+    const text = msg.text ?? "";
     // Slash commands whose meaning is unrelated to the pending card (e.g.
     // `/next` to flush cached outbound, `/steps 简洁`, `/status`,
     // `/workspace …`) bypass the card and execute normally. The
@@ -2036,7 +2053,7 @@ export class WeChatDSHBridge {
     // `/plan`, `/goal`, `/compact`) also bypass the card — a pending
     // approval/question card must not swallow a management command.
     // `isBypassableNativeCommand` only matches shapes the registry could
-    // plausibly own; the dsh-wechat-owned `/rp`/`/rq`/`/stop` semantics
+    // plausibly own; the dsh-dingtalk-owned `/rp`/`/rq`/`/stop` semantics
     // are kept off this branch so the card handler retains its meaning
     // even when the native registry happens to be composed.
     //
@@ -2104,7 +2121,7 @@ export class WeChatDSHBridge {
       event: "inbound",
       user: maskUserId(userId),
       chars: text.length,
-      items: (msg.item_list ?? []).length,
+      items: msg.attachment ? 1 : 0,
     });
 
     if (text) {
@@ -2145,7 +2162,7 @@ export class WeChatDSHBridge {
       // DSH native command dispatch (plan / goal / compact / ...).
       // Probes the host's `ctx.commands` registry; if the leading-slash
       // name is registered for this session, the native handler runs and
-      // its settled CommandExecution renders as a WeChat reply. Anything
+      // its settled CommandExecution renders as a DingTalk reply. Anything
       // else (no registry, shape not registered, agent not yet ensured)
       // returns `false` and the local whitelist / forwarding path takes
       // over unchanged. This is the only entry point that talks to the
@@ -2375,7 +2392,7 @@ export class WeChatDSHBridge {
     this.trackWatchedSession(user.userId, user.sessionId);
   }
 
-  private async forwardToAgent(user: UserState, msg: WeixinMessage): Promise<void> {
+  private async forwardToAgent(user: UserState, msg: InboundMessage): Promise<void> {
     const previousSessionId = user.sessionId;
     const { agent, replacedSessionId } = await this.agents.ensure(user, { replaceOnResumeFailure: true });
     if (this.interactionStopped) return;
@@ -2400,20 +2417,30 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Convert ONE inbound WeChat message into prompt blocks (text + media).
+   * Convert ONE inbound DingTalk message into prompt blocks (text + attachments).
    *
    * Split out of {@link forwardToAgent} so a merged batch can build its blocks
    * from SEVERAL messages and then hand them to the same delivery path — the
    * agent ensure, the `/at` mention, the source marker and the busy-enter
    * choice must exist exactly once.
    */
-  private promptBlocksFor(msg: WeixinMessage): Promise<Array<{ type: "text"; text: string }>> {
+  private promptBlocksFor(msg: InboundMessage): Promise<Array<{ type: "text"; text: string }>> {
     const tempDir = path.join(this.config.storageDir, "tempfile");
-    return weixinMessageToPrompt(msg, this.config.cdnBaseUrl, (m) => this.log(m), tempDir, {
+    const credentials = this.credentials;
+    if (!credentials) {
+      return Promise.resolve([{ type: "text", text: msg.text ?? "[钉钉凭据缺失，无法下载附件]" }]);
+    }
+    return dingTalkMessageToPrompt(msg, {
+      api: this.api,
+      credentials,
+      log: (m) => this.log(m),
+      tempDir,
       // Spelling only: `@文件` renders as an openable chip in the GUI and the
       // host's FILE_REFERENCE_PROMPT tells the model to `read` it; the plain-path
       // wording is the same pointer as prose. Neither inlines the file.
       refStyle: this.mediaAtRefEnabled() ? "at" : "path",
+      maxBytes: INBOUND_FILE_MAX_BYTES,
+      signal: this.disposeAbort.signal,
     });
   }
 
@@ -2477,7 +2504,7 @@ export class WeChatDSHBridge {
     // `MENTION_BLOCK_BREAK` in `at-refs.ts`.
     const mentionBlock = staged ? buildMentionBlock(stagedRefList(staged)) : undefined;
     if (mentionBlock) blocks.push({ type: "text", text: mentionBlock });
-    this.markSessionSource(user.sessionId, "wechat");
+    this.markSessionSource(user.sessionId, "dingtalk");
     // Busy-time delivery follows the DSH `ui-conversation.busyEnter` setting
     // (the GUI's 「繁忙时 Enter 键行为」 row): while the agent is running,
     // `queue` keeps the historical follow-up-turn behavior and `steer`
@@ -2487,13 +2514,13 @@ export class WeChatDSHBridge {
     // window already closed degrades to the next waking queue turn inside
     // AgentLoop, so neither mode can lose the message.
     const mode = agent.status === "running" ? this.ops.busyEnter() : "queue";
-    this.agents.followup(agent, blocks, mode, (id) => this.markWechatMessage(id));
+    this.agents.followup(agent, blocks, mode, (id) => this.markDingTalkMessage(id));
     if (staged) this.dropPendingRefs(user.userId);
   }
 
   // ─── Inbound merge window (打字合并 + 图片/文件合并) ───
   //
-  // One thought typed as five WeChat messages used to cost five turns. Bare
+  // One thought typed as five messages used to cost five turns. Bare
   // text now enters a per-chat buffer that is delivered as ONE prompt when the
   // silence window elapses or the message cap is reached. The rules that keep
   // this from becoming a trap:
@@ -2515,7 +2542,7 @@ export class WeChatDSHBridge {
   //     the agent as its own turn. Voice-without-a-transcript is never held —
   //     holding it would delay a turn only to merge in a placeholder.
   //
-  // Toggle from WeChat with `/merge on|off|status` and `/media on|off`;
+  // Toggle from DingTalk with `/merge on|off|status` and `/media on|off`;
   // parameter defaults live in `config.ts`. `mergeSilenceMs: 0` (or
   // `/merge off`) restores one-turn-per-message exactly.
 
@@ -2594,12 +2621,12 @@ export class WeChatDSHBridge {
    *     it wants, so waiting for another sentence would only add latency;
    *   - voice / anything else → never held.
    */
-  private async enqueueInbound(user: UserState, msg: WeixinMessage): Promise<void> {
-    const text = extractText(msg.item_list);
-    const items = msg.item_list ?? [];
-    const hasItemMedia = items.some((item) => item.type !== undefined && item.type !== MessageItemType.TEXT);
-    const holdable = this.mediaMergeEnabled() ? findMediaItem(msg.item_list) : undefined;
-    const holdAsMedia = isHoldableMediaItem(holdable) && text === "";
+  private async enqueueInbound(user: UserState, msg: InboundMessage): Promise<void> {
+    const text = msg.text ?? "";
+    const attachment = msg.attachment;
+    const hasItemMedia = attachment !== undefined;
+    const holdable = this.mediaMergeEnabled() ? attachment : undefined;
+    const holdAsMedia = isHoldableAttachment(holdable) && text === "";
     const state = this.mergedText.get(user.userId);
     const hasBuffered = state !== undefined && state.entries.length > 0;
     const batchHasMedia = state?.entries.some((entry) => entry.kind === "media") === true;
@@ -2611,8 +2638,8 @@ export class WeChatDSHBridge {
     if (holdAsMedia) {
       const target = this.mergeStateFor(user.userId);
       const now = Date.now();
-      const sourceAt = typeof msg.create_time_ms === "number" && Number.isFinite(msg.create_time_ms)
-        ? msg.create_time_ms
+      const sourceAt = typeof msg.createdAt === "number" && Number.isFinite(msg.createdAt)
+        ? msg.createdAt
         : now;
       const newer = target.entries.length === 0 || sourceAt >= target.newestSourceAt;
       target.entries.push({ kind: "media", msg, at: now });
@@ -2646,7 +2673,7 @@ export class WeChatDSHBridge {
       target.entries.push({ kind: "text", text, at: Date.now() });
       target.newestSourceAt = Math.max(
         target.newestSourceAt,
-        typeof msg.create_time_ms === "number" && Number.isFinite(msg.create_time_ms) ? msg.create_time_ms : Date.now(),
+        typeof msg.createdAt === "number" && Number.isFinite(msg.createdAt) ? msg.createdAt : Date.now(),
       );
       await this.flushMergedText(user.userId, "media-caption");
       return;
@@ -2688,8 +2715,8 @@ export class WeChatDSHBridge {
     }
 
     const now = Date.now();
-    const sourceAt = typeof msg.create_time_ms === "number" && Number.isFinite(msg.create_time_ms)
-      ? msg.create_time_ms
+    const sourceAt = typeof msg.createdAt === "number" && Number.isFinite(msg.createdAt)
+      ? msg.createdAt
       : now;
     const newer = batch.entries.length === 0 || sourceAt >= batch.newestSourceAt;
     if (body.length > 0) {
@@ -2900,7 +2927,7 @@ export class WeChatDSHBridge {
     if (window <= 0) return `on（窗口 0ms = 立即转发）${mediaSuffix}`;
     // How long the oldest open batch has been waiting: the window is otherwise
     // invisible until it fires, which makes "why is nothing happening?" hard
-    // to answer from WeChat alone.
+    // to answer from DingTalk alone.
     const open = [...this.mergedText.values()].find((state) => state.entries.length > 0);
     const openFor = open ? Math.round((Date.now() - open.firstAt) / 1000) : undefined;
     return `on（静默 ${(window / 1000).toFixed(1)}s / 上限 ${this.mergeMaxMsgs()} 条 / 强制放行 ${Math.round(this.mergeForcedReleaseMs() / 1000)}s${pending > 0 ? ` / 暂存 ${pending} 条（已等 ${openFor}s）${mediaSuffix}` : ""}）`;
@@ -2921,10 +2948,10 @@ export class WeChatDSHBridge {
     return total;
   }
 
-  // ─── Outbound: DSH → WeChat ───
+  // ─── Outbound: DSH → DingTalk ───
 
   /**
-   * Handle one session event for a WeChat-bound session.
+   * Handle one session event for a DingTalk-bound session.
    * Assistant prose stays separate; reasoning and tool events accumulate in
    * one process group until prose, a decision card, or turn/end.
    * Silent mode buffers only the last assistant prose.
@@ -2944,11 +2971,11 @@ export class WeChatDSHBridge {
       if (this.seenOutputEvents.size > 256) this.seenOutputEvents.delete(this.seenOutputEvents.values().next().value!);
     }
     // Mark the message source BEFORE the agent assembles its prompt.
-    // Agent followups (WeChat AND GUI) go through `inbox.append` →
+    // Agent followups (DingTalk AND GUI) go through `inbox.append` →
     // `session.append('agent/inbox/spliced')` — this event is emitted at
     // ENQUEUE time, i.e. before the agent claims the message and assembles
-    // the system prompt (preStep). WeChat-injected messages are those
-    // whose id is in `wechatMessageIds`; anything else in a next-turn splice is a GUI
+    // the system prompt (preStep). DingTalk-injected messages are those
+    // whose id is in `dingTalkMessageIds`; anything else in a next-turn splice is a GUI
     // (or other-surface) message, so the surface marker is correct at
     // assembly time instead of one turn late.
     if (event.type === "agent/inbox/spliced") {
@@ -2959,19 +2986,20 @@ export class WeChatDSHBridge {
         // messages. A pure deletion (`inserted.length === 0`, `removedCount > 0`)
         // is the agent-loop's `inbox.claim` pulling the message out of
         // next-turn for processing — it would otherwise overwrite the just-
-        // written "wechat" marker with "gui" before prompt assembly reads it
-        // (see commit history: this masked WeChat→GUI as "gui" for every turn).
+        // written "dingtalk" marker with "gui" before prompt assembly reads it
+        // (see commit history: this masked DingTalk→GUI as "gui" for every turn).
         if (inserted.length > 0) {
-          const isWechat = inserted.some(
-            (m) => typeof m?.id === "string" && this.wechatMessageIds.has(m.id),
+          const fromDingTalk = inserted.some(
+            (m) => typeof m?.id === "string" && this.dingTalkMessageIds.has(m.id),
           );
-          this.markSessionSource(sessionId, isWechat ? "wechat" : "gui");
+          this.markSessionSource(sessionId, fromDingTalk ? "dingtalk" : "gui");
         }
-        // Trigger the native "正在输入" indicator for WeChat-bound turns.
-        // Any next-turn splice on a WeChat-bound session means the agent is
+        // Open the turn surface (🤔 reaction + lazily created AI card) for
+        // DingTalk-bound turns.
+        // Any next-turn splice on a DingTalk-bound session means the agent is
         // about to run (agent.status flips to "running") — show typing
-        // regardless of whether the trigger message came from WeChat or the
-        // GUI; the WeChat-bound user is waiting either way. The pure-claim
+        // regardless of whether the trigger message came from DingTalk or the
+        // GUI; the DingTalk-bound user is waiting either way. The pure-claim
         // splice is included too: agent.status is already "running" by then
         // and `beginTyping` is idempotent.
         const typingUser = this.userForAgent(sessionId);
@@ -2995,10 +3023,10 @@ export class WeChatDSHBridge {
         // agent/inbox/spliced above; this echo is emitted AFTER assembly,
         // so it only corrects sessions whose splice event was missed).
         const id = typeof data.id === "string" ? data.id : undefined;
-        const isWechatEcho = id !== undefined && this.wechatMessageIds.has(id);
-        if (isWechatEcho) {
-          this.markSessionSource(sessionId, "wechat");
-          this.wechatMessageIds.delete(id);
+        const isDingTalkEcho = id !== undefined && this.dingTalkMessageIds.has(id);
+        if (isDingTalkEcho && id !== undefined) {
+          this.markSessionSource(sessionId, "dingtalk");
+          this.dingTalkMessageIds.delete(id);
         } else {
           this.markSessionSource(sessionId, "gui");
         }
@@ -3087,7 +3115,7 @@ export class WeChatDSHBridge {
       })();
     }
 
-    if (!this.showsProcess() || !this.token || this.tokenGiveUp) this.processes.delete(sessionId);
+    if (!this.showsProcess() || !this.botReady()) this.processes.delete(sessionId);
     switch (event.type) {
       case "turn/start":
         this.clearSessionOutput(sessionId);
@@ -3372,7 +3400,7 @@ export class WeChatDSHBridge {
   /** Flush accumulated process on the FIRST prose chunk, before the response commits. */
   handleAssistantStream(sessionId: string, frame: AssistantStreamFrame): void {
     const user = this.userForAgent(sessionId);
-    if (this.interactionStopped || !user || !this.showsProcess() || !this.token || this.tokenGiveUp) {
+    if (this.interactionStopped || !user || !this.showsProcess() || !this.botReady()) {
       this.assistantStreams.delete(sessionId);
       return;
     }
@@ -3424,7 +3452,7 @@ export class WeChatDSHBridge {
   }
 
   private processFor(sessionId: string): ExecutionProcess | undefined {
-    if (!this.showsProcess() || !this.token || this.tokenGiveUp) return undefined;
+    if (!this.showsProcess() || !this.botReady()) return undefined;
     let process = this.processes.get(sessionId);
     if (!process) {
       process = new ExecutionProcess(this.userForAgent(sessionId)?.cwd);
@@ -3435,7 +3463,7 @@ export class WeChatDSHBridge {
 
   private flushProcess(sessionId: string, userId: string): void {
     const process = this.processes.get(sessionId);
-    if (!this.showsProcess() || !this.token || this.tokenGiveUp || this.userForAgent(sessionId)?.userId !== userId) {
+    if (!this.showsProcess() || !this.botReady() || this.userForAgent(sessionId)?.userId !== userId) {
       this.processes.delete(sessionId);
       return;
     }
@@ -3449,7 +3477,16 @@ export class WeChatDSHBridge {
     if (text && !this.isMinimal()) this.pushOutput(userId, text, true);
   }
 
+  /**
+   * Push one line of turn output.
+   *
+   * While a turn card is open this appends to the card (created on the first
+   * line, streamed from there); every other case — cards disabled, the turn's
+   * card failed to create, or text produced outside a turn — goes over the
+   * ordinary message path.
+   */
   private pushOutput(userId: string, text: string, plainText = false): void {
+    if (this.pushCardText(userId, text)) return;
     void this.sendReply(userId, text, { plainText }).catch((err) => this.log(`output send failed: ${String(err)}`));
   }
 
@@ -3477,7 +3514,7 @@ export class WeChatDSHBridge {
     this.dropPendingFinal(agentId);
     // Error text is untrusted prose: a failing request often quotes the
     // Authorization header or an API key back at us. Mask before it
-    // crosses into WeChat (the one place assistant-visible text is not
+    // crosses into DingTalk (the one place assistant-visible text is not
     // masked — see `maskSecrets`).
     void this.sendReply(user.userId, `⚠️ Agent 出错: ${maskSecrets(String(error))}`).catch(() => {});
     void this.notifyCrossSessionError(agentId, error);
@@ -3486,8 +3523,8 @@ export class WeChatDSHBridge {
   // ─── Host waterfalls: approval/question cards (GUI-equivalent mirror) ───
 
   /**
-   * Plugin dispose only — abandon pending WeChat waiters so `next()` (GUI)
-   * can still settle. WeChat reconnect/logout must NOT call this.
+   * Plugin dispose only — abandon pending DingTalk waiters so `next()` (GUI)
+   * can still settle. DingTalk reconnect/logout must NOT call this.
    */
   stopInteraction(): void {
     this.interactionStopped = true;
@@ -3511,7 +3548,7 @@ export class WeChatDSHBridge {
   /**
    * DSH 0.1.2 Web cards dismiss only when the waterfall `request.signal`
    * aborts (Gateway then pushes a `cancel` frame). The tool's own
-   * `exec.signal` must stay live so the turn can continue after a WeChat
+   * `exec.signal` must stay live so the turn can continue after a DingTalk
    * answer — so we replace `req.signal` with a fork for `next()` (GUI)
    * and abort only that fork when this answerer returns. The original
    * turn abort is forwarded onto the fork so a GUI Stop still withdraws
@@ -3533,13 +3570,13 @@ export class WeChatDSHBridge {
 
   private abortGuiCard(guiAbort: AbortController): void {
     if (guiAbort.signal.aborted) return;
-    guiAbort.abort(new Error("dsh-wechat: settled from WeChat"));
+    guiAbort.abort(new Error("dsh-dingtalk: settled from DingTalk"));
   }
 
   /**
    * Host `approval/request` waterfall answerer. Races the GUI (`next()`)
-   * against a WeChat reply so whoever answers first wins. No WeChat peer
-   * → immediately `next()`. Soft timeout withdraws the WeChat waiter
+   * against a DingTalk reply so whoever answers first wins. No DingTalk peer
+   * → immediately `next()`. Soft timeout withdraws the DingTalk waiter
    * without deciding, leaving the GUI card live.
    */
   async answerApprovalRequest(
@@ -3553,7 +3590,7 @@ export class WeChatDSHBridge {
     if (!sessionId) return next();
     const userId = this.recipientForSession(sessionId);
     if (!userId) {
-      this.log(`approval/request ignored (no WeChat peer for session ${sessionId})`);
+      this.log(`approval/request ignored (no DingTalk peer for session ${sessionId})`);
       return next();
     }
     const guiAbort = this.forkGuiCardSignal(req);
@@ -3562,7 +3599,7 @@ export class WeChatDSHBridge {
     const approvalId =
       typeof req.callId === "string" && req.callId ? req.callId : rpcId;
     let settleWechat: ((outcome: "allowed-once" | "rejected") => void) | null = null;
-    const wechat = new Promise<"allowed-once" | "rejected">((resolve) => {
+    const dingtalkReply = new Promise<"allowed-once" | "rejected">((resolve) => {
       settleWechat = resolve;
     });
     const card: PendingApproval = {
@@ -3599,11 +3636,11 @@ export class WeChatDSHBridge {
         this.log(`approval next() failed: ${String(err)}`);
         return { source: "gui" as const, outcome: "unavailable" as ApprovalOutcome };
       });
-    const wechatWrapped = wechat.then((outcome) => ({ source: "wechat" as const, outcome }));
+    const dingtalkWrapped = dingtalkReply.then((outcome) => ({ source: "dingtalk" as const, outcome }));
 
-    const winner = await Promise.race([gui, wechatWrapped]);
+    const winner = await Promise.race([gui, dingtalkWrapped]);
     void gui.then(() => undefined, () => undefined);
-    void wechatWrapped.then(() => undefined, () => undefined);
+    void dingtalkWrapped.then(() => undefined, () => undefined);
     this.removeApprovalCard(userId, rpcId);
     this.abortGuiCard(guiAbort);
     if (winner.source === "gui") {
@@ -3622,8 +3659,8 @@ export class WeChatDSHBridge {
 
   /**
    * Host `user-questions/request` waterfall answerer. Same race as
-   * approvals: WeChat vs GUI, first settle wins. Soft timeout withdraws
-   * the WeChat waiter without answering.
+   * approvals: DingTalk vs GUI, first settle wins. Soft timeout withdraws
+   * the DingTalk waiter without answering.
    */
   async answerQuestionRequest(
     req: QuestionRequestLike,
@@ -3636,7 +3673,7 @@ export class WeChatDSHBridge {
     if (!sessionId || !Array.isArray(questions) || questions.length === 0) return next();
     const userId = this.recipientForSession(sessionId);
     if (!userId) {
-      this.log(`user-questions/request ignored (no WeChat peer for session ${sessionId})`);
+      this.log(`user-questions/request ignored (no DingTalk peer for session ${sessionId})`);
       return next();
     }
     const guiAbort = this.forkGuiCardSignal(req);
@@ -3644,7 +3681,7 @@ export class WeChatDSHBridge {
     const rpcId = `wx-q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     let settleWechat: ((answer: AskUserQuestionAnswer) => void) | null = null;
     let cancelWechat: ((reason: unknown) => void) | null = null;
-    const wechat = new Promise<AskUserQuestionAnswer>((resolve, reject) => {
+    const dingtalkReply = new Promise<AskUserQuestionAnswer>((resolve, reject) => {
       settleWechat = resolve;
       cancelWechat = reject;
     });
@@ -3673,14 +3710,14 @@ export class WeChatDSHBridge {
 
     type QuestionWinner =
       | { source: "gui"; answer: AskUserQuestionAnswer }
-      | { source: "wechat"; answer: AskUserQuestionAnswer };
+      | { source: "dingtalk"; answer: AskUserQuestionAnswer };
     const gui = Promise.resolve()
       .then(() => next())
       .then((answer): QuestionWinner => ({ source: "gui", answer }));
-    const wechatWrapped = wechat.then((answer): QuestionWinner => ({ source: "wechat", answer }));
+    const dingtalkWrapped = dingtalkReply.then((answer): QuestionWinner => ({ source: "dingtalk", answer }));
 
     try {
-      const winner = await Promise.race([gui, wechatWrapped]);
+      const winner = await Promise.race([gui, dingtalkWrapped]);
       this.removeQuestionCard(userId, rpcId);
       if (winner.source === "gui" && this.shouldNotifyCrossSession(userId)) {
         void this.sendReply(userId, "✅ 提问已回答。").catch(() => {});
@@ -3695,10 +3732,10 @@ export class WeChatDSHBridge {
     } finally {
       // Dismiss the Web composer card (0.1.2 listens to request.signal).
       this.abortGuiCard(guiAbort);
-      // The loser of the race (GUI next() or a leftover WeChat waiter) must
+      // The loser of the race (GUI next() or a leftover DingTalk waiter) must
       // not become an unhandled rejection after this answerer returns.
       void gui.then(() => undefined, () => undefined);
-      void wechatWrapped.then(() => undefined, () => undefined);
+      void dingtalkWrapped.then(() => undefined, () => undefined);
     }
   }
 
@@ -3723,7 +3760,7 @@ export class WeChatDSHBridge {
         if (!frame.rpcId || !sessionId || !approvalId) return;
         const userId = this.recipientForSession(sessionId);
         if (!userId) {
-          this.log(`approval/requested ignored (no WeChat peer for session ${sessionId})`);
+          this.log(`approval/requested ignored (no DingTalk peer for session ${sessionId})`);
           return;
         }
         const card: PendingApproval = {
@@ -3774,7 +3811,7 @@ export class WeChatDSHBridge {
         if (!frame.rpcId || !sessionId || !Array.isArray(questions) || questions.length === 0) return;
         const userId = this.recipientForSession(sessionId);
         if (!userId) {
-          this.log(`question/requested ignored (no WeChat peer for session ${sessionId})`);
+          this.log(`question/requested ignored (no DingTalk peer for session ${sessionId})`);
           return;
         }
         const card: PendingQuestion = {
@@ -3894,7 +3931,7 @@ export class WeChatDSHBridge {
     const tip = !foreign && total > 1
       ? `\n\n此卡编号 P${index}：回复 P${index}=… 指定本卡；P${index}=/rq 关闭此卡。`
       : "";
-    await this.sendReply(userId, `${header}\n${context}\n${formatQuestionForWeChat(questions)}${foreign}${tip}`);
+    await this.sendReply(userId, `${header}\n${context}\n${formatQuestionForDingTalk(questions)}${foreign}${tip}`);
   }
 
   /**
@@ -4028,7 +4065,7 @@ export class WeChatDSHBridge {
     this.clearCrossSessionTurnNotified(userId, sessionId);
   }
 
-  /** Push every still-pending card that has not yet been shown on WeChat. */
+  /** Push every still-pending card that has not yet been shown on DingTalk. */
   private async flushUnseenCardsForUser(userId: string): Promise<void> {
     const approvals = (this.pendingApprovals.get(userId) ?? []).filter((c) => !this.isCardPushed(userId, c.rpcId));
     const questions = (this.pendingQuestions.get(userId) ?? []).filter((c) => !this.isCardPushed(userId, c.rpcId));
@@ -4042,7 +4079,7 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Resolve the WeChat user for a calling DSH agent id. Prefers the user
+   * Resolve the DingTalk user for a calling DSH agent id. Prefers the user
    * bound to this agent (session) id; otherwise falls back to the first
    * known user (single-user deployments are the norm). Returns undefined
    * only when no user has ever interacted with the bridge.
@@ -4053,7 +4090,7 @@ export class WeChatDSHBridge {
     return this.state.all()[0];
   }
 
-  /** The WeChat user a card for `sessionId` goes to: its bound user, else the first known user. */
+  /** The DingTalk user a card for `sessionId` goes to: its bound user, else the first known user. */
   private recipientForSession(sessionId: string): string | undefined {
     return this.resolveUserForAgent(sessionId)?.userId;
   }
@@ -4072,7 +4109,7 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Cards the user may answer from WeChat right now.
+   * Cards the user may answer from DingTalk right now.
    * Gate off → current session only (unseen background cards stay silent).
    * Gate on  → every pending card (they were / will be pushed in full).
    */
@@ -4142,7 +4179,7 @@ export class WeChatDSHBridge {
     return this.notifyTaskEventsEnabled() && this.config.notifyTaskFullReply === true;
   }
 
-  /** Record that the card's full content was pushed to WeChat for this user. */
+  /** Record that the card's full content was pushed to DingTalk for this user. */
   private markCardPushed(userId: string, rpcId: string): void {
     if (!rpcId) return;
     const set = this.pushedCardRpcIds.get(userId) ?? new Set<string>();
@@ -4166,7 +4203,7 @@ export class WeChatDSHBridge {
    */
   private pushCardOnce(userId: string, rpcId: string, send: () => Promise<void>): void {
     if (this.interactionStopped) return;
-    if (!this.botReady() || this.tokenGiveUp) {
+    if (!this.botReady()) {
       this.log(
         `card ${rpcId} not marked as pushed: bot unreachable `
         + "(no token / -14 give-up), so a later attempt can still deliver it",
@@ -4180,7 +4217,7 @@ export class WeChatDSHBridge {
     });
   }
 
-  /** Whether the card's full content was already pushed to WeChat for this user. */
+  /** Whether the card's full content was already pushed to DingTalk for this user. */
   private isCardPushed(userId: string, rpcId: string): boolean {
     return this.pushedCardRpcIds.get(userId)?.has(rpcId) ?? false;
   }
@@ -4278,7 +4315,7 @@ export class WeChatDSHBridge {
         void this.sendReply(userId, `ℹ️ 该权限请求已在其他端处理（${receipt.reason ?? "not-pending"}）。`).catch(() => {});
         continue;
       }
-      // The WeChat reply is what settled this card, so the user gets a
+      // The DingTalk reply is what settled this card, so the user gets a
       // direct receipt. Deliberately NOT gated by crossSessionNotify /
       // notifyTaskEvents / silent: those gate *unsolicited* cross-session
       // notices, while this confirms an action the user just took — same
@@ -4319,7 +4356,7 @@ export class WeChatDSHBridge {
       return { accepted: true };
     }
     // Test-seeded cards have no live waterfall waiter; treating the
-    // WeChat reply as accepted keeps /rp and reply grammar working.
+    // DingTalk reply as accepted keeps /rp and reply grammar working.
     return { accepted: true };
   }
 
@@ -4536,19 +4573,19 @@ export class WeChatDSHBridge {
       const detail = this.notifyTaskFullReplyEnabled() ? "full（完成提醒带全文）" : "summary（完成提醒带摘要）";
       await this.sendReply(
         userId,
-        `🔔 跨会话决策推送: ${on}（任意会话的权限/提问卡整卡推送，微信直接回复）\n跨会话任务完成提醒: ${task}（${detail}）\n切换决策推送: /notify on|off\n切换任务提醒: /notify tasks on|off\n完成提醒详细程度: 见设置页「完整显示任务完成回复」`,
+        `🔔 跨会话决策推送: ${on}（任意会话的权限/提问卡整卡推送，钉钉直接回复）\n跨会话任务完成提醒: ${task}（${detail}）\n切换决策推送: /notify on|off\n切换任务提醒: /notify tasks on|off\n完成提醒详细程度: 见设置页「完整显示任务完成回复」`,
       );
       return;
     }
     if (cmd.kind === "on") {
       this.persistEditable({ crossSessionNotify: true });
-      await this.sendReply(userId, "✅ 跨会话决策推送已开启。后台权限/提问卡会整卡推到微信，直接回复即可。");
+      await this.sendReply(userId, "✅ 跨会话决策推送已开启。后台权限/提问卡会整卡推到钉钉，直接回复即可。");
       await this.flushUnseenCardsForUser(userId);
       return;
     }
     if (cmd.kind === "off") {
       this.persistEditable({ crossSessionNotify: false });
-      await this.sendReply(userId, "🔕 跨会话决策推送已关闭。仅当前会话的卡可在微信回复。");
+      await this.sendReply(userId, "🔕 跨会话决策推送已关闭。仅当前会话的卡可在钉钉回复。");
       return;
     }
     if (cmd.kind === "tasks-on") {
@@ -4674,18 +4711,18 @@ export class WeChatDSHBridge {
   private async handleSurfaceCommand(userId: string, cmd: SurfaceCommand): Promise<void> {
     if (cmd.mode === "on") {
       this.persistEditable({ surfacePromptEnabled: true });
-      await this.sendReply(userId, "✅ 微信渠道提示词已开启。下一轮微信消息会注入设置页中的提示词。");
+      await this.sendReply(userId, "✅ 钉钉渠道提示词已开启。下一轮钉钉消息会注入设置页中的提示词。");
       return;
     }
     if (cmd.mode === "off") {
       this.persistEditable({ surfacePromptEnabled: false });
-      await this.sendReply(userId, "🔕 微信渠道提示词已关闭。");
+      await this.sendReply(userId, "🔕 钉钉渠道提示词已关闭。");
       return;
     }
     const on = this.config.surfacePromptEnabled ? "on" : "off";
     await this.sendReply(
       userId,
-      `微信渠道提示词: ${on}（/surface on|off 切换；正文在设置页编辑）`,
+      `钉钉渠道提示词: ${on}（/surface on|off 切换；正文在设置页编辑）`,
     );
   }
 
@@ -4777,7 +4814,7 @@ export class WeChatDSHBridge {
     await this.sendReply(
       userId,
       `🧵 打字合并: ${this.mergeStatusText()}`
-      + "\n切换: /merge on|off（设置页「打字合并」同步，写入 config.json 后重新扫码仍保留）",
+      + "\n切换: /merge on|off（设置页「打字合并」同步，写入 config.json 后重启仍保留）",
     );
   }
 
@@ -4831,7 +4868,7 @@ export class WeChatDSHBridge {
       `🖼 图片/文件合并: ${this.mediaMergeStatusText()}`
       + "\n切换: /media on|off（是否等待随后那条文字）、/media at|path（@引用 还是纯路径措辞）"
       + "\n两种交付都只是指针：文件内容不会进消息，模型需要时自己 read。"
-      + "\n设置页「图片与文件」同步，写入 config.json 后重新扫码仍保留。",
+      + "\n设置页「图片与文件」同步，写入 config.json 后重启仍保留。",
     );
   }
 
@@ -4998,7 +5035,7 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * WeChat-facing session label: cleaned title (id prefix fallback) + full id.
+   * DingTalk-facing session label: cleaned title (id prefix fallback) + full id.
    */
   private async formatSessionLabel(sessionId: string, cwd?: string): Promise<string> {
     const raw = (await this.ops.readSessionTitle(sessionId, cwd)) ?? sessionId.slice(0, 12);
@@ -5066,7 +5103,7 @@ export class WeChatDSHBridge {
    * A plain `header.cwd === user.cwd` string compare misses the same
    * directory spelled with a trailing separator, a `.` segment, or a
    * different letter case — the host's `workspaceRegistry` resolves all of
-   * those to one workspace, so the WeChat side must agree with it.
+   * those to one workspace, so the DingTalk side must agree with it.
    *
    * Sessions with no recorded cwd stay excluded, as before.
    */
@@ -5162,7 +5199,7 @@ export class WeChatDSHBridge {
           const presetLabel = presetId
             ? (presets.find((p) => p.id === presetId)?.name ?? presetId)
             : undefined;
-          // One line per entry: WeChat renders `\n` in BOT text unreliably
+          // One line per entry: DingTalk renders `\n` in BOT text unreliably
           // (entries collapse together), so every field rides the same line
           // and each entry stays identifiable by its `N.` prefix.
           lines.push(
@@ -5300,7 +5337,7 @@ export class WeChatDSHBridge {
   // ─── /fork ────────────────────────────────────────────────────────────────
 
   /**
-   * `/fork` — 按轮次分叉当前会话（GUI 聊天页「轮次尾巴 → 分叉」的微信入口）。
+   * `/fork` — 按轮次分叉当前会话（GUI 聊天页「轮次尾巴 → 分叉」的钉钉入口）。
    *
    * Three forms, all addressed by the FULL-list row number so a window never
    * changes what a number means (the `/s list` rule):
@@ -5310,7 +5347,7 @@ export class WeChatDSHBridge {
    *
    * The turn fold (`ops.readSessionTurns`) mirrors the host's `turnOutline`
    * projection, and `switch` calls the same `sessionController.fork` the GUI
-   * calls with the same boundary (that turn's `turn/end` seq), so a WeChat fork
+   * calls with the same boundary (that turn's `turn/end` seq), so a DingTalk fork
    * and a GUI fork of the same turn produce equivalent children.
    */
   private async handleForkCommand(userId: string, cmd: ForkCommand): Promise<void> {
@@ -5377,7 +5414,7 @@ export class WeChatDSHBridge {
 
   /**
    * `/fork switch <编号>` — fork at that turn's closing event and rebind
-   * WeChat to the child, which is what the GUI does when it opens the child
+   * DingTalk to the child, which is what the GUI does when it opens the child
    * it just created.
    *
    * Every refusal happens BEFORE the host call, so a failed fork never leaves
@@ -5430,7 +5467,7 @@ export class WeChatDSHBridge {
     await this.sendReply(
       userId,
       agent
-        ? `✅ 已从第 ${index} 轮分叉：${label} — ${user.cwd}\n${profile}\n之后的微信消息发给新会话；原会话仍在 /s list 里。`
+        ? `✅ 已从第 ${index} 轮分叉：${label} — ${user.cwd}\n${profile}\n之后的钉钉消息发给新会话；原会话仍在 /s list 里。`
         : `⚠️ 已从第 ${index} 轮分叉：${label} — ${user.cwd}，但新会话无法加载（日志可能不可读）。发送 /s new 新建，或换一条会话。\n${profile}`,
     );
   }
@@ -5455,7 +5492,7 @@ export class WeChatDSHBridge {
    * Handle `/s pin [编号]` and `/s unpin [编号]`.
    *
    * The pin set lives in the host registry (`workspaceRegistry.pinnedSessionIds`),
-   * so the GUI sidebar and WeChat read and write one durable set. Without a row
+   * so the GUI sidebar and DingTalk read and write one durable set. Without a row
    * number the command acts on the user's currently bound session — the common
    * case, needing no list first. With one, the number resolves through the exact
    * rows of the latest `/s list` (same helper `/s switch` uses), so a number the
@@ -5745,7 +5782,7 @@ export class WeChatDSHBridge {
           case "unsupported":
             await this.sendReply(
               userId,
-              "⚠️ 当前部署不支持在微信端切换会话 Preset（agentPresets 服务不可用）。可在 DSH 界面切换。",
+              "⚠️ 当前部署不支持在钉钉端切换会话 Preset（agentPresets 服务不可用）。可在 DSH 界面切换。",
             );
             return;
           default:
@@ -5909,7 +5946,7 @@ export class WeChatDSHBridge {
         // Route through the Host session controller first: `selectModel` is
         // the exact Remote the GUI model picker submits, so it records the
         // durable `model/selection`, installs the selection for the next
-        // step, and updates the default — GUI and WeChat stay on one plan.
+        // step, and updates the default — GUI and DingTalk stay on one plan.
         // Only deployments without that service fall back to the legacy
         // in-memory request override.
         const selection = {
@@ -5983,7 +6020,7 @@ export class WeChatDSHBridge {
   /**
    * `/at` — stage a session or file reference for the NEXT message.
    *
-   * WeChat has no composer, so the GUI's `@` completion is replaced by an
+   * DingTalk has no composer, so the GUI's `@` completion is replaced by an
    * explicit staging step: `/at` records the reference, replies with what is
    * staged, and `forwardToAgent` prepends the mentions to the next delivered
    * message. Every rejection below happens BEFORE anything is sent, because
@@ -6376,7 +6413,7 @@ export class WeChatDSHBridge {
     // "absolute paths identify files or directories on the host", and the
     // agent's sandbox policy — not this bridge — is what decides whether it can
     // open the file. Refusing a Desktop path here would break the single most
-    // common use ("read this file I just saved"), unlike `send_wechat`, where
+    // common use ("read this file I just saved"), unlike `send_dingtalk`, where
     // the bridge itself reads the bytes and the boundary protects real content.
     const display = await this.relativeRefPath(user.cwd, absolute);
     const mention = formatFileMention({ path: display, kind });
@@ -6428,9 +6465,9 @@ export class WeChatDSHBridge {
   private async describeMissingAtPath(user: UserState, target: string): Promise<string> {
     const lines = [`⚠️ 找不到: ${target}`];
     // A path that carried invisible marks is worth naming: the user sees a
-    // correct-looking path in WeChat, so "not found" alone reads as a bug.
+    // correct-looking path in DingTalk, so "not found" alone reads as a bug.
     if (hasInvisibleMarks(target)) {
-      lines.push("（该路径含不可见格式字符，如复制路径时带上的 U+202A；请在微信里重新手打，或先粘贴到记事本再复制）");
+      lines.push("（该路径含不可见格式字符，如复制路径时带上的 U+202A；请在聊天里重新手打，或先粘贴到记事本再复制）");
     }
     const suggestions = await this.suggestAtPathCandidates(user, target);
     if (suggestions.length > 0) {
@@ -6646,7 +6683,7 @@ export class WeChatDSHBridge {
   // ─── History ──────────────────────────────────────────────────────────────
 
   /**
-   * `/history` — 按轮次回看当前会话（GUI 侧边栏「这一轮说了什么」的微信入口）。
+   * `/history` — 按轮次回看当前会话（GUI 侧边栏「这一轮说了什么」的钉钉入口）。
    *
    * Two forms, addressed by the FULL-list row number so a window never changes
    * what a number means (the `/s list` rule):
@@ -6930,8 +6967,8 @@ export class WeChatDSHBridge {
         }
         // S1: the default is GLOBAL and PERSISTENT — it is written into the
         // `permission` settings document and applies to every session this
-        // DSH install creates from now on, WeChat-related or not. A chat
-        // message proving possession of a WeChat account must therefore not be
+        // DSH install creates from now on, DingTalk-related or not. A chat
+        // message proving possession of a DingTalk account must therefore not be
         // able to raise it; a de-escalating write is still allowed.
         if (!this.config.allowRemotePermissionEscalation && this.isEscalatingPreset(service, name)) {
           this.audit.record({
@@ -6944,10 +6981,10 @@ export class WeChatDSHBridge {
             userId,
             [
               `⛔ 已拒绝：${this.describePermission(service, name)} 会放宽**全局**默认权限。`,
-              "该默认值写入 DSH 设置，对所有新会话生效（与微信无关），属于提权操作，只能在本机界面完成。",
+              "该默认值写入 DSH 设置，对所有新会话生效（与钉钉无关），属于提权操作，只能在本机界面完成。",
               "请打开 DSH 界面 → 设置 → 权限（Permission）→ 默认预设，选择该预设并保存。",
               "会话级切换不受影响：/perm switch <名称> 只作用于当前会话。",
-              "如确实需要微信端修改全局默认，请在设置页开启「允许微信放宽全局默认权限」（配置键 allowRemotePermissionEscalation）。",
+              "如确实需要钉钉端修改全局默认，请在设置页开启「允许钉钉放宽全局默认权限」（配置键 allowRemotePermissionEscalation）。",
             ].join("\n"),
           );
           return;
@@ -7051,7 +7088,7 @@ export class WeChatDSHBridge {
   /**
    * Apply the user's model override to a frozen request config. Called from
    * the `agent/request` waterfall listener (registered in index.ts) for
-   * WeChat-bound agents. An override without a reasoning effort leaves the
+   * DingTalk-bound agents. An override without a reasoning effort leaves the
    * caller's effort untouched (`/model switch` does not clear a set effort).
    *
    * The override itself is preserved by `handleModelCommand` when the user
@@ -7107,12 +7144,12 @@ export class WeChatDSHBridge {
 
   /**
    * Color marker for status rows. Each field has its own semantic —
-   * `简洁` means "we stop forwarding process to WeChat" (warning), while
+   * `简洁` means "we stop forwarding process to DingTalk" (warning), while
    * `标准`/`极简` are deliberate delivery choices (good). The colored glyph
    * is field-specific; this helper just annotates an explicit `value` with
-   * `🟢` / `🔴`. iLink text items
-   * have no `<font color>` support — emoji glyphs are the only
-   * colored channel that survives the wire.
+   * `🟢` / `🔴`. DingTalk markdown has no `<font color>` support in the
+   * card template — emoji glyphs are the only colored channel that survives
+   * the wire.
    */
   private paintBadge(value: string, polarity: "positive" | "warning" | "neutral"): string {
     if (polarity === "positive") return `🟢 ${value}`;
@@ -7125,6 +7162,117 @@ export class WeChatDSHBridge {
     if (mode === "minimal") return this.paintBadge(`极简（暂存 ${this.pendingFinal.size}）`, "positive");
     if (mode === "concise") return this.paintBadge("简洁", "warning");
     return this.paintBadge("标准", "positive");
+  }
+
+  /**
+   * Append one diagnostic line to `<storageDir>/debug.jsonl`.
+   *
+   * A plugin running inside the desktop host has no visible stdout, so a
+   * "connected but silent" report would otherwise be undiagnosable. The log is
+   * bounded (256 KiB, one rotation) and carries METADATA only — frame type,
+   * topic, message id, masked sender, which fields were present — never message
+   * content and never credentials.
+   */
+  private debugLog(event: string, data: Record<string, unknown> = {}): void {
+    try {
+      const file = path.join(this.config.storageDir, "debug.jsonl");
+      fs.mkdirSync(this.config.storageDir, { recursive: true, mode: 0o700 });
+      try {
+        if (fs.statSync(file).size > 256 * 1024) fs.renameSync(file, `${file}.1`);
+      } catch {
+        // no file yet — nothing to rotate
+      }
+      fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), event, ...data })}\n`, { mode: 0o600 });
+    } catch {
+      // Diagnostics must never break message handling.
+    }
+  }
+
+  /** Newest inbound timestamp seen, seeded from the audit trail at startup. */
+  private auditLastInboundAt: number | undefined;
+
+  /**
+   * Recover "last message received" from the audit trail.
+   *
+   * The per-connection callback counter starts at zero on every restart, which
+   * made a perfectly healthy channel look dead in the settings page. The audit
+   * log survives restarts, so the newest `inbound` record is the honest answer.
+   */
+  private seedInboundActivity(): void {
+    try {
+      const file = path.join(this.config.storageDir, "audit.jsonl");
+      const stat = fs.statSync(file);
+      const start = Math.max(0, stat.size - 8 * 1024);
+      const length = stat.size - start;
+      if (length <= 0) return;
+      const fd = fs.openSync(file, "r");
+      const buffer = Buffer.alloc(length);
+      try {
+        fs.readSync(fd, buffer, 0, length, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const lines = buffer.toString("utf8").split("\n");
+      for (let index = lines.length - 1; index >= 0; index--) {
+        const line = (lines[index] ?? "").trim();
+        if (!line) continue;
+        try {
+          const record = JSON.parse(line) as { event?: string; time?: string };
+          if (record.event === "inbound" && typeof record.time === "string") {
+            const at = Date.parse(record.time);
+            if (Number.isFinite(at)) {
+              this.auditLastInboundAt = at;
+              return;
+            }
+          }
+        } catch {
+          // A partially written first line is expected; keep scanning.
+        }
+      }
+    } catch {
+      // No audit file yet — nothing to recover.
+    }
+  }
+
+  /** Where the diagnostic trail lives (surfaced by /status and the panel). */
+  debugLogPath(): string {
+    return path.join(this.config.storageDir, "debug.jsonl");
+  }
+
+  /**
+   * The single most useful sentence for whoever is staring at "已连接但没消息".
+   * Ordered from "nothing is configured" to "registration succeeded but no
+   * traffic", so the first actionable cause wins.
+   */
+  private connectionHint(stream: StreamStatus | undefined): string | undefined {
+    if (this.credentialsRejected) return "钉钉凭据被拒绝：请更新 AppKey/AppSecret";
+    if (!this.credentials) return "未配置钉钉凭据：请在设置 → 钉钉填写 AppKey/AppSecret";
+    // "No callback since this connection opened" is NOT a fault: the counter
+    // is per connection and resets on every restart. Only a rejected
+    // credential is actionable here; the panel shows the last inbound time as
+    // plain fact instead of guessing at a cause.
+    void stream;
+    return undefined;
+  }
+
+  /** One-line DingTalk connection summary for `/status`. */
+  private connectionStatusLabel(): string {
+    const stream = this.streamClient?.status();
+    if (this.credentialsRejected) return this.paintBadge("凭据被拒绝", "warning");
+    if (!this.credentials) return this.paintBadge("未配置凭据", "neutral");
+    if (this.streamDown) {
+      return this.paintBadge(`重连中（已重连 ${stream?.reconnectAttempts ?? 0} 次）`, "warning");
+    }
+    switch (this.connectionState.phase) {
+      case "connected":
+        return this.paintBadge("已连接", "positive");
+      case "connecting":
+        return this.paintBadge("连接中", "neutral");
+      case "failed":
+        return this.paintBadge("连接失败", "warning");
+      default:
+        return this.paintBadge("空闲", "neutral");
+    }
   }
 
   private async formatStatus(user: UserState): Promise<string> {
@@ -7175,6 +7323,7 @@ export class WeChatDSHBridge {
       `• 工作区: ${user.cwd}`,
       `• 会话: ${sessionLabel}`,
       `• Agent: ${agentLabel}`,
+      `• 钉钉连接: ${this.connectionStatusLabel()}`,
       ...pendingLines,
       presetLines.sessionLine,
       `• 模型: ${active?.provider && active?.model ? `${active.provider}/${active.model}${effortSuffix}` : "（默认）"}`,
@@ -7186,7 +7335,7 @@ export class WeChatDSHBridge {
       // 工作步骤: 标准/极简 are deliberate delivery choices (good); 简洁 is
       // the old "stop forwarding process" warning state, so it stays red.
       `• 工作步骤: ${this.workStepsStatusBadge()}`,
-      `• 微信提示词: ${this.paintBadge(this.config.surfacePromptEnabled ? "on" : "off", this.config.surfacePromptEnabled ? "positive" : "neutral")}`,
+      `• 钉钉提示词: ${this.paintBadge(this.config.surfacePromptEnabled ? "on" : "off", this.config.surfacePromptEnabled ? "positive" : "neutral")}`,
       // 强制透传 on = the gateway stops intercepting commands, which is
       // precisely the state a user must never be surprised by — so the row is
       // warning-coloured, and it also shows an armed `/raw once`.
@@ -7234,7 +7383,7 @@ export class WeChatDSHBridge {
     // limits, etc. The aggregator (`renderProjectionSection`) groups
     // known keys by intent (mode / usage / session / other), renders
     // each known key with a purpose-built smart formatter, and falls
-    // back to JSON for unknown keys — DSH adds new plugins → WeChat
+    // back to JSON for unknown keys — DSH adds new plugins → DingTalk
     // lights up new rows under `[其它]` with zero bridge change.
     //
     // `config.statusMode` decides how many buckets are printed: `brief`
@@ -7253,7 +7402,7 @@ export class WeChatDSHBridge {
           const { values } = proj.snapshot(agent.session as never);
           sectionLines = renderProjectionSection(values, { mode: this.config.statusMode });
         } catch (err) {
-          console.warn(`[dsh-wechat] sessionProjections.snapshot failed: ${String(err)}`);
+          console.warn(`[dsh-dingtalk] sessionProjections.snapshot failed: ${String(err)}`);
         }
       }
     }
@@ -7310,7 +7459,7 @@ export class WeChatDSHBridge {
     try {
       listed = jobs.list(sessionId);
     } catch (err) {
-      console.warn(`[dsh-wechat] jobs.list(${maskUserId(sessionId)}) failed: ${String(err)}`);
+      console.warn(`[dsh-dingtalk] jobs.list(${maskUserId(sessionId)}) failed: ${String(err)}`);
       return undefined;
     }
     if (!Array.isArray(listed)) return undefined;
@@ -7426,7 +7575,7 @@ export class WeChatDSHBridge {
       effortLabel = level?.name ?? active.reasoningEffort;
     }
 
-    // "思考等级" rather than the shorter "思考": WeChat already streams the
+    // "思考等级" rather than the shorter "思考": DingTalk already streams the
     // model's reasoning as 「🧠 思考 · …」, so the bare word would read as that
     // content instead of the effort setting.
     return `• 预设: ${presetLabel} · 模型: ${modelLabel} · 思考等级: ${effortLabel}`;
@@ -7550,7 +7699,7 @@ export class WeChatDSHBridge {
     return this.ops.defaultModelSelection();
   }
 
-  // ─── send-wechat tool ───
+  // ─── send-dingtalk tool ───
 
   /** Effective outgoing-file size ceiling (bytes); malformed config falls back to the default. */
   private maxOutgoingFileBytes(): number {
@@ -7576,7 +7725,7 @@ export class WeChatDSHBridge {
    *
    * The sender is resolved from the calling agent id — never from the
    * recipient fallback. Those are different questions: an unbound (GUI)
-   * session still sends to the first known WeChat user, and the file bound
+   * session still sends to the first known DingTalk user, and the file bound
    * must be the CALLER's, otherwise any session could read any other
    * session's workspace by relying on the recipient fallback.
    */
@@ -7602,7 +7751,7 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Validate one `send_wechat` file: it must exist, be a regular file, fit in
+   * Validate one `send_dingtalk` file: it must exist, be a regular file, fit in
    * {@link maxOutgoingFileBytes}, and — unless `allowAnyFilePath` is set —
    * resolve inside one of {@link outgoingFileRoots}.
    *
@@ -7638,52 +7787,47 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * Handle the `send_wechat` tool: push text or a local file to a
-   * WeChat user. The recipient is the user bound to the calling agent
-   * (session), or — when the agent has no binding — the first known
-   * WeChat user (single-user deployments are the norm).
+   * Handle the `send_dingtalk` tool: push text or a local file to the DingTalk
+   * user bound to the calling session (or, when the agent has no binding, the
+   * first known user — single-user deployments are the norm).
    *
    * Delivery goes through `deliverOutbound`, so tool pushes share the same
-   * per-user gateway budget as assistant replies, and budget overflow /
-   * transient send failures are queued (`/next` or the next inbound
-   * message flushes them) instead of being lost. A queued push reports
-   * `ok: true` with an explicit "queued" message: the bridge has taken
-   * over delivery, and an error result would only tempt the model into
-   * retrying (→ duplicate deliveries on flush). Only an unreadable
+   * durable queue as assistant replies, and transient failures are queued
+   * (`/next` or the next inbound message flushes them) instead of being lost.
+   * A queued push reports `ok: true` with an explicit "queued" message: the
+   * bridge has taken over delivery, and an error result would only tempt the
+   * model into retrying (→ duplicate deliveries on flush). Only an unreadable
    * `file_path` returns `ok: false` immediately.
    *
-   * S2: `file_path` is NOT an arbitrary-file-read primitive. The path is
-   * validated against the sending session's workspace (and every registered
-   * workspace) with a size ceiling before anything is read or queued; the
-   * check happens against the CALLER, not against the recipient fallback, so
-   * an unbound session cannot borrow another session's roots.
+   * `file_path` is NOT an arbitrary-file-read primitive: it is validated
+   * against the sending session's workspace (and every registered workspace)
+   * with a size ceiling before anything is read or queued.
    */
-  async handleSendWeChat(agentId: string, args: { text?: string; file_path?: string }): Promise<{ ok: boolean; message: string }> {
+  async handleSendDingTalk(agentId: string, args: { text?: string; file_path?: string }): Promise<{ ok: boolean; message: string }> {
     const user = this.resolveUserForAgent(agentId);
     if (!user) {
-      return { ok: false, message: "no WeChat user has interacted yet; a WeChat message must arrive before send_wechat can be used" };
+      return { ok: false, message: "还没有用户通过钉钉与机器人对话过；先收到一条钉钉消息才能使用 send_dingtalk" };
     }
-    if (!this.token) {
-      return { ok: false, message: "WeChat is not logged in" };
+    if (!this.credentials) {
+      return { ok: false, message: "钉钉凭据未配置：请在 设置 → DingTalk 填写 AppKey/AppSecret" };
     }
-    if (this.tokenGiveUp) {
-      return { ok: false, message: "WeChat bot token is invalid; re-scan the QR code" };
+    if (this.credentialsRejected) {
+      return { ok: false, message: "钉钉凭据被拒绝：请在 设置 → DingTalk 更新 AppKey/AppSecret" };
     }
 
     // Rate limit BEFORE the send. This is the agent-initiated path only —
     // assistant replies are the user's own answer and must never be gated
     // here. Refusing loudly (ok:false) is the point: a silent send would let
-    // a loop keep pushing until WeChat's 10-message window is spent on
-    // narration, and the model would never learn to stop.
-    const limitPerMinute = this.config.sendWechatRateLimitPerMinute;
+    // a loop keep pushing narration and the model would never learn to stop.
+    const limitPerMinute = this.config.sendRateLimitPerMinute;
     if (!this.pushRate.accept(limitPerMinute)) {
       const waitSeconds = this.pushRate.retryAfterSeconds();
-      this.log(`send_wechat refused: ${this.pushRate.count()} push(es) in the last minute (limit ${limitPerMinute})`);
+      this.log(`send_dingtalk refused: ${this.pushRate.count()} push(es) in the last minute (limit ${limitPerMinute})`);
       return {
         ok: false,
         message:
-          `rate limited: ${this.pushRate.count()} send_wechat push(es) in the last 60s (limit ${limitPerMinute}/min). `
-          + `Do NOT keep pushing — finish the task and put the result in your normal reply`
+          `rate limited: ${this.pushRate.count()} send_dingtalk push(es) in the last 60s (limit ${limitPerMinute}/min). `
+          + "Do NOT keep pushing — finish the task and put the result in your normal reply"
           + (waitSeconds > 0 ? `; the next push is accepted in ~${waitSeconds}s` : "")
           + ".",
       };
@@ -7692,14 +7836,11 @@ export class WeChatDSHBridge {
     if (args.file_path) {
       const filePath = args.file_path;
       const fileName = filePath.split(/[\\/]/).pop() ?? "file";
-      // S2: validate BEFORE reading/queueing anything. The bound is evaluated
-      // against the CALLING session (`agentId`), not against the recipient
-      // fallback resolved above.
       const refusal = await this.guardOutgoingFile(agentId, filePath);
       if (refusal) {
-        this.log(`send_wechat file refused: ${refusal}`);
+        this.log(`send_dingtalk file refused: ${refusal}`);
         this.audit.record({
-          event: "send_wechat-file",
+          event: "send_dingtalk-file",
           user: maskUserId(user.userId),
           sender: maskUserId(agentId),
           path: filePath,
@@ -7708,24 +7849,18 @@ export class WeChatDSHBridge {
         return { ok: false, message: refusal };
       }
       this.audit.record({
-        event: "send_wechat-file",
+        event: "send_dingtalk-file",
         user: maskUserId(user.userId),
         sender: maskUserId(agentId),
         path: filePath,
         result: "allowed",
       });
-      // Send images/videos with their native media type so WeChat renders
-      // them inline; everything else goes as a file attachment.
-      const mediaType = mediaTypeForFile(fileName);
-      const kind = mediaType === UploadMediaType.IMAGE ? "image" : mediaType === UploadMediaType.VIDEO ? "video" : "file";
+      const kind = mediaKindForFile(fileName);
       const outcome = await this.deliverOutbound(user.userId, { kind: "file", filePath, fileName });
       if (outcome === "failed") {
-        if (this.tokenGiveUp) {
-          return { ok: false, message: "WeChat bot token is invalid; re-scan the QR code" };
+        if (this.credentialsRejected) {
+          return { ok: false, message: "钉钉凭据被拒绝：请在 设置 → DingTalk 更新 AppKey/AppSecret" };
         }
-        // Distinguish "grew past the cap between the guard and the read" from
-        // a genuinely unreadable path — the log line is precise, the tool
-        // result should be too.
         const size = await this.outgoingFileSize(filePath);
         const max = this.maxOutgoingFileBytes();
         if (size !== undefined && size > max) {
@@ -7735,9 +7870,9 @@ export class WeChatDSHBridge {
       }
       return outcome === "sent"
         ? { ok: true, message: `sent ${kind} ${fileName}` }
-        : { ok: true, message: this.tokenInvalid
-          ? `queued ${kind} ${fileName}; WeChat session timed out, will send after recover`
-          : `queued ${kind} ${fileName}; delivery deferred by WeChat rate limiting, the user can flush with /next` };
+        : { ok: true, message: this.streamDown
+          ? `queued ${kind} ${fileName}; 钉钉连接断开，恢复后自动补发`
+          : `queued ${kind} ${fileName}; 钉钉发送失败已暂存，用户可发送 /next 重试` };
     }
     if (args.text) {
       const segments = splitText(args.text, this.config.textChunkLimit);
@@ -7750,22 +7885,48 @@ export class WeChatDSHBridge {
         } else if (outcome === "cached") {
           queued++;
         } else {
-          return { ok: false, message: this.tokenGiveUp ? "WeChat bot token is invalid; re-scan the QR code" : "failed to send WeChat message" };
+          return { ok: false, message: this.credentialsRejected ? "钉钉凭据被拒绝：请在设置页更新" : "failed to send DingTalk message" };
         }
       }
       return queued === 0
         ? { ok: true, message: `sent ${sent} message(s)` }
-        : { ok: true, message: this.tokenInvalid
-          ? `sent ${sent} message(s), queued ${queued} (session timeout; will send after recover)`
-          : `sent ${sent} message(s), queued ${queued} (WeChat rate limiting); the user can flush with /next` };
+        : { ok: true, message: this.streamDown
+          ? `sent ${sent} message(s), queued ${queued}（连接断开，恢复后补发）`
+          : `sent ${sent} message(s), queued ${queued}（钉钉发送失败已暂存）；用户可发送 /next 继续` };
     }
     return { ok: false, message: "provide either text or file_path" };
   }
 
-  // ─── Outbound sending (WeChat gateway limits) ───
+  // ─── Outbound sending (durable queue) ───
   //
-  // Assistant replies and send_wechat tool pushes share ONE window budget
-  // and ONE FIFO queue because this bridge intentionally serves one peer.
+  // Assistant replies and send_dingtalk tool pushes share ONE FIFO queue
+  // because this bridge intentionally serves one peer. DingTalk has no
+  // per-window send cap (the previous channel's rolling 10-message window is
+  // gone), so the queue exists purely for reliability: anything that cannot be
+  // delivered right now is parked and flushed on `/next`, on the next inbound
+  // message, or when the Stream reconnects.
+
+  /** The route a reply takes right now: the live inbound webhook, else the peer. */
+  private currentReplyTarget(): ReplyTarget | undefined {
+    if (this.replyTarget) return this.replyTarget;
+    const userId = this.peerUserId ?? this.state.all()[0]?.userId;
+    return userId ? { conversationType: "single", conversationId: userId, userId } : undefined;
+  }
+
+  /** Build the send route, or `undefined` when there is no usable identity. */
+  private sendContext(): SendContext | undefined {
+    const credentials = this.credentials;
+    if (!credentials) return undefined;
+    const target = this.currentReplyTarget();
+    return {
+      api: this.api,
+      credentials,
+      robotCode: credentials.robotCode,
+      ...(target ? { target } : {}),
+      markdown: true,
+      signal: this.disposeAbort.signal,
+    };
+  }
 
   /** Deliver one item, serialized with all other outbound sends and flushes. */
   private deliverOutbound(
@@ -7780,11 +7941,9 @@ export class WeChatDSHBridge {
   }
 
   /**
-   * One outbound attempt, audited. Split from the body so EVERY caller —
-   * `deliverOutbound`, `sendReply`'s batch and `flushPendingLocked` — records
-   * exactly one line per attempt without sprinkling audit calls over a dozen
-   * early returns. Body contents are never recorded: kind, size and outcome
-   * only.
+   * One outbound attempt, audited. Split from the body so EVERY caller records
+   * exactly one line per attempt. Body contents are never recorded: kind, size
+   * and outcome only.
    */
   private async deliverOutboundLocked(
     userId: string,
@@ -7798,7 +7957,6 @@ export class WeChatDSHBridge {
       kind: item.kind,
       ...(item.kind === "text" ? { chars: item.text.length } : { file: item.fileName }),
       result: outcome,
-      ...(outcome === "sent" ? { windowCount: this.wechatMsgCount } : {}),
       ...(outcome === "cached" ? { queueLength: this.outboundCache.length } : {}),
     });
     return outcome;
@@ -7810,20 +7968,19 @@ export class WeChatDSHBridge {
     opts?: { parkOnError?: boolean },
   ): Promise<"sent" | "cached" | "failed"> {
     const parkOnError = opts?.parkOnError !== false;
-    const token = this.token;
     const generation = this.outboundGeneration;
-    if (!token || this.tokenGiveUp) {
+    if (!this.botReady()) {
       this.logDropOutbound(item.kind === "text" ? item.text.slice(0, 60) : item.fileName);
       return "failed";
     }
-    if (this.tokenInvalid) {
+    if (this.streamDown) {
       this.logDropOutbound(item.kind === "text" ? item.text.slice(0, 60) : item.fileName);
       if (!parkOnError) return "failed";
       await this.parkOutbound(userId, item);
       return "cached";
     }
 
-    // Validate file paths before consuming budget or poisoning the durable queue.
+    // Validate file paths before poisoning the durable queue.
     let buffer: Buffer | undefined;
     if (item.kind === "file") {
       // Size ceiling at the READ site too, not only at the tool entry: a
@@ -7845,72 +8002,50 @@ export class WeChatDSHBridge {
     }
 
     if (generation !== this.outboundGeneration) return "failed";
-    // Payloads behind a failed / rate-limited item must not overtake it.
+    // Payloads behind a failed item must not overtake it.
     if (parkOnError && this.outboundCache.length > 0) {
       await this.parkOutbound(userId, item);
       return "cached";
     }
-    const count = this.wechatMsgCount;
-    if (count >= MSG_LIMIT_MAX) {
-      if (!parkOnError) return "failed";
-      await this.parkOutbound(userId, item);
-      // No notice here: an 11th direct send would hit the same closed window.
-      return "cached";
-    }
 
-    // Persist the conservative reservation before crossing the remote-send boundary.
-    this.wechatMsgCount = count + 1;
-    this.persistOutboundState(userId);
-    const contextToken = this.wireContextToken ?? undefined;
+    const context = this.sendContext();
+    if (!context) {
+      this.logDropOutbound(item.kind === "text" ? item.text.slice(0, 60) : item.fileName);
+      return "failed";
+    }
     try {
       if (item.kind === "text") {
-        const payload = count + 1 > MSG_LIMIT_WARN
-          ? item.text + `\n\n⚠️ 微信限制连续发送消息数量10条（已发 ${count + 1} 条），发送 /next 可继续`
-          : item.text;
-        await sendTextMessage(userId, payload, {
-          baseUrl: token.baseUrl,
-          token: token.token,
-          contextToken,
-        });
+        await sendTextMessage(item.text, context);
       } else {
-        await sendMediaMessage(userId, mediaTypeForFile(item.fileName), buffer!, {
-          baseUrl: token.baseUrl,
-          token: token.token,
-          contextToken,
-          cdnBaseUrl: this.config.cdnBaseUrl,
-          fileName: item.fileName,
-        });
+        await sendMediaMessage(mediaKindForFile(item.fileName), buffer!, item.fileName, context);
       }
       return "sent";
     } catch (err) {
       this.log(`outbound send error (${item.kind}): ${String(err)}`);
       if (generation !== this.outboundGeneration) return "failed";
-      if (isMessageLimitError(err)) {
-        this.wechatMsgCount = MSG_LIMIT_MAX;
-        if (!parkOnError) return "failed";
-        await this.parkOutbound(userId, item);
-        return "cached";
-      }
-      if (isInvalidRequestError(err)) {
-        this.log(`drop outbound (invalid request, not queued): ${item.kind === "text" ? item.text.slice(0, 60) : item.fileName}`);
+      if (isAuthError(err)) {
+        this.markCredentialsRejected(String(err));
+        this.logDropOutbound(item.kind === "text" ? item.text.slice(0, 60) : item.fileName);
         return "failed";
       }
-      if (isSessionTimeoutError(err)) {
-        this.markTokenInvalid();
-        this.logDropOutbound(item.kind === "text" ? item.text.slice(0, 60) : item.fileName);
-        if (!parkOnError) return "failed";
-        await this.parkOutbound(userId, item);
-        return "cached";
+      if (isRejectedError(err)) {
+        // DingTalk refused the payload itself (missing target, bad file type):
+        // queueing it again would only fail the same way.
+        this.log(`drop outbound (rejected by DingTalk, not queued): ${item.kind === "text" ? item.text.slice(0, 60) : item.fileName}`);
+        return "failed";
       }
-      // Logout/re-login may abort an in-flight send. Never carry that text
-      // across identities; every other delivery error is parked.
-      if (!this.token || this.tokenGiveUp) {
+      // Logout / credential change may abort an in-flight send. Never carry
+      // that text across identities; every other delivery error is parked.
+      if (!this.botReady()) {
         this.logDropOutbound(item.kind === "text" ? item.text.slice(0, 60) : item.fileName);
         return "failed";
       }
       if (!parkOnError) {
         this.log(`drop outbound (control reply, not queued): ${item.kind === "text" ? item.text.slice(0, 60) : item.fileName}`);
         return "failed";
+      }
+      if (isRateLimitError(err) || isTransientError(err)) {
+        this.log(`outbound rate limited / transient (${String(err)}); queueing`);
       }
       await this.parkOutbound(userId, item);
       await this.notifyCachePendingLocked(userId);
@@ -7922,32 +8057,16 @@ export class WeChatDSHBridge {
    * Append to the one durable FIFO. At the soft cap the oldest item is
    * FORCE-SENT instead of dropped; at the hard ceiling it is dropped with a
    * loud log, because that ceiling is what actually bounds memory.
-   *
-   * The cap exists to bound memory, but the queue's contents are exactly
-   * what must not vanish: notifications, task conclusions, tool pushes. So
-   * reaching the cap means "try harder", not "discard": one item leaves the
-   * queue by being delivered. The only way it is still lost is if that send
-   * itself fails, and `deliverOutboundLocked` then appends it again (there
-   * is room, one slot was just freed) so nothing is destroyed silently.
-   *
-   * A force-send that keeps failing, however, frees nothing: the queue would
-   * otherwise grow for the whole outage, taking `state.json` with it. The
-   * hard ceiling is where the oldest item is sacrificed instead, so the
-   * "never silently drop" promise degrades to "never *silently* drop" rather
-   * than to an unbounded process.
    */
   private async parkOutbound(userId: string, item: CachedMessage): Promise<void> {
     // `capFlushActive` breaks the reentrancy: a failed force-send parks its
     // item again, and without the flag that park would ask for another
-    // force-send, which fails again — an unbounded loop that never returns
-    // to the caller waiting on `deliverOutbound`.
+    // force-send, which fails again — an unbounded loop.
     if (this.outboundCache.length >= MAX_OUTBOUND_QUEUE && !this.capFlushActive) {
       const oldest = this.outboundCache[0];
       const label = oldest === undefined
         ? "(none)"
         : oldest.kind === "text" ? oldest.text.slice(0, 60) : oldest.fileName;
-      // One line per force-send would flood the log when the queue sits at
-      // the cap for a long time; report first entry and then every 50th.
       if (this.capFlushes === 0 || this.capFlushes % 50 === 0) {
         this.log(`outbound cache cap (${MAX_OUTBOUND_QUEUE}) reached; force-sending oldest instead of dropping it: ${label}${this.capFlushes > 0 ? ` (${this.capFlushes} force-sent so far)` : ""}`);
       }
@@ -7955,11 +8074,7 @@ export class WeChatDSHBridge {
       this.capFlushActive = true;
       try {
         // MUST be the locked variant: `parkOutbound` only ever runs inside
-        // `deliverOutboundLocked`, which already holds the `serializeOutbound`
-        // slot. Calling the public `flushPending` here would queue this work
-        // behind the operation that is awaiting it — a self-deadlock that
-        // wedges the whole outbound chain (every later send, unrelated ones
-        // included, never settles).
+        // `deliverOutboundLocked`, which already holds the serialize slot.
         await this.flushPendingLocked(userId, { silent: true, force: true });
       } finally {
         this.capFlushActive = false;
@@ -7976,35 +8091,28 @@ export class WeChatDSHBridge {
     this.persistOutboundState(userId);
   }
 
-  /** Best-effort notice for transient failures while budget remains. */
+  /** Best-effort notice: something is parked and `/next` can flush it. */
   private async notifyCachePendingLocked(userId: string): Promise<void> {
-    if (this.cacheNoticeSent || this.wechatMsgCount >= MSG_LIMIT_MAX) return;
-    const token = this.token;
-    if (!token || this.tokenInvalid || this.outboundCache.length === 0) return;
+    if (this.cacheNoticeSent || this.outboundCache.length === 0) return;
+    const context = this.sendContext();
+    if (!context || this.streamDown) return;
     this.cacheNoticeSent = true;
-    this.wechatMsgCount++;
-    this.persistOutboundState(userId);
-    const notice = `💾 有 ${this.outboundCache.length} 条消息暂存待发（微信限流或发送失败），发送 /next 可继续发送。`;
+    const notice = `💾 有 ${this.outboundCache.length} 条消息暂存待发（钉钉发送失败或限流），发送 /next 可继续发送。`;
     try {
-      await sendTextMessage(userId, notice, {
-        baseUrl: token.baseUrl,
-        token: token.token,
-        ...(this.wireContextToken ? { contextToken: this.wireContextToken } : {}),
-      });
+      await sendTextMessage(notice, context);
     } catch (err) {
       this.cacheNoticeSent = false;
-      if (isMessageLimitError(err)) this.wechatMsgCount = MSG_LIMIT_MAX;
-      if (isSessionTimeoutError(err)) this.markTokenInvalid();
+      if (isAuthError(err)) this.markCredentialsRejected(String(err));
       this.persistOutboundState(userId);
     }
   }
 
   private async sendReply(userId: string, text: string, opts?: { parkOnError?: boolean; plainText?: boolean }): Promise<void> {
-    if (!this.token || this.tokenGiveUp) {
+    if (!this.botReady()) {
       this.logDropOutbound(text.slice(0, 60));
       return;
     }
-    const formatted = opts?.plainText ? text.trim() : formatForWeChat(text);
+    const formatted = opts?.plainText ? text.trim() : formatForDingTalk(text);
     if (!formatted) return;
     const segments = splitText(formatted, this.config.textChunkLimit);
     const generation = this.outboundGeneration;
@@ -8017,18 +8125,18 @@ export class WeChatDSHBridge {
     });
   }
 
-  /** After -14 recovery, silently flush the one peer's parked outbound. */
+  /** After the Stream recovers, silently flush the one peer's parked outbound. */
   private async flushParkedAfterRecover(): Promise<void> {
     const userId = this.peerUserId ?? this.state.all()[0]?.userId;
     if (!userId || this.outboundCache.length === 0) {
-      this.log("-14 recovered; no parked outbound to flush");
+      this.log("Stream recovered; no parked outbound to flush");
       return;
     }
-    this.log(`-14 recovered; flushing ${this.outboundCache.length} parked item(s) for ${userId}`);
+    this.log(`Stream recovered; flushing ${this.outboundCache.length} parked item(s) for ${userId}`);
     await this.flushPending(userId, { silent: true });
   }
 
-  /** Flush the one FIFO (/next, next inbound, or -14 recovery). */
+  /** Flush the one FIFO (/next, next inbound, or Stream recovery). */
   private flushPending(userId: string, opts?: { silent?: boolean; force?: boolean }): Promise<void> {
     return this.serializeOutbound(() => this.flushPendingLocked(userId, opts));
   }
@@ -8051,26 +8159,13 @@ export class WeChatDSHBridge {
     let dropped = 0;
     let sentCount = 0;
 
-    for (let index = 0; index < cache.length; index++) {
-      const msg = cache[index]!;
-      if (!this.token || this.tokenGiveUp || this.tokenInvalid) break;
-      // `force` (the cap-pressure flush) sends exactly ONE item past the
-      // closed 10-message window: dropping is the one outcome the cap must
-      // never produce, and the gateway is the authority on whether the
-      // window is really closed. Bounded to the first iteration so a park
-      // does not drain the whole 100-item cache into a closed window.
-      const forced = opts?.force === true && index === 0;
-      if (this.wechatMsgCount >= MSG_LIMIT_MAX && !forced) break;
-      const token = this.token;
-      this.wechatMsgCount++;
-      this.persistOutboundState(userId);
+    for (const msg of cache) {
+      if (!this.botReady() || this.streamDown) break;
+      const context = this.sendContext();
+      if (!context) break;
       try {
         if (msg.kind === "text") {
-          await sendTextMessage(userId, msg.text, {
-            baseUrl: token.baseUrl,
-            token: token.token,
-            contextToken: this.wireContextToken ?? undefined,
-          });
+          await sendTextMessage(msg.text, context);
         } else {
           let buffer: Buffer;
           const size = await this.outgoingFileSize(msg.filePath);
@@ -8091,28 +8186,21 @@ export class WeChatDSHBridge {
             this.persistOutboundState(userId);
             continue;
           }
-          await sendMediaMessage(userId, mediaTypeForFile(msg.fileName), buffer, {
-            baseUrl: token.baseUrl,
-            token: token.token,
-            contextToken: this.wireContextToken ?? undefined,
-            cdnBaseUrl: this.config.cdnBaseUrl,
-            fileName: msg.fileName,
-          });
+          await sendMediaMessage(mediaKindForFile(msg.fileName), buffer, msg.fileName, context);
         }
         sentCount++;
         this.outboundCache.shift();
         this.persistOutboundState(userId);
       } catch (err) {
         this.log(`flush send error: ${String(err)}`);
-        if (isInvalidRequestError(err)) {
-          this.log(`flush dropping invalid cached ${msg.kind === "text" ? "text" : msg.fileName}`);
+        if (isAuthError(err)) this.markCredentialsRejected(String(err));
+        if (isRejectedError(err)) {
+          this.log(`flush dropping rejected cached ${msg.kind === "text" ? "text" : msg.fileName}`);
           dropped++;
           this.outboundCache.shift();
           this.persistOutboundState(userId);
           continue;
         }
-        if (isMessageLimitError(err)) this.wechatMsgCount = MSG_LIMIT_MAX;
-        if (isSessionTimeoutError(err)) this.markTokenInvalid();
         break;
       }
     }
@@ -8122,7 +8210,7 @@ export class WeChatDSHBridge {
     const dropSuffix = dropped > 0 ? `，${dropped} 条无法投递的缓存已丢弃` : "";
     if (remaining.length > 0) {
       this.log(`flush leftover ${remaining.length} item(s) for ${userId} (sent ${sentCount})`);
-      if (!opts?.silent && this.wechatMsgCount < MSG_LIMIT_MAX) {
+      if (!opts?.silent) {
         await this.deliverOutboundLocked(
           userId,
           { kind: "text", text: `✅ 已发送 ${sentCount} 条，剩余 ${remaining.length} 条缓存，/next 继续。${dropSuffix}` },
@@ -8131,7 +8219,7 @@ export class WeChatDSHBridge {
       }
     } else {
       this.log(`flush completed ${sentCount} item(s) for ${userId}${dropSuffix}`);
-      if (!opts?.silent && this.wechatMsgCount < MSG_LIMIT_MAX) {
+      if (!opts?.silent) {
         await this.deliverOutboundLocked(
           userId,
           { kind: "text", text: `✅ 全部 ${sentCount} 条缓存消息已发送${dropSuffix}。` },
@@ -8141,18 +8229,14 @@ export class WeChatDSHBridge {
     }
   }
 
-
   private log(msg: string): void {
-    console.log(`[dsh-wechat] ${msg}`);
+    console.log(`[dsh-dingtalk] ${msg}`);
   }
 
-  private previewMessage(msg: WeixinMessage): string {
-    const text = extractText(msg.item_list);
-    if (text) {
-      return text.length > 80 ? `${text.slice(0, 80)}…` : text;
-    }
-    const types = (msg.item_list ?? []).map((i) => i.type).join(",");
-    return `[media types: ${types || "none"}]`;
+  private previewMessage(msg: InboundMessage): string {
+    const text = msg.text ?? "";
+    if (text) return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+    return msg.attachment ? `[${msg.attachment.kind}]` : "[空消息]";
   }
 }
 
@@ -8168,7 +8252,7 @@ function stagedRefList(state: PendingRefsState): StagedReference[] {
 }
 
 /**
- * Clean a session title for WeChat display: strip legacy per-message hint
+ * Clean a session title for DingTalk display: strip legacy per-message hint
  * blocks (pre-fix sessions), collapse newlines/whitespace, and truncate.
  */
 function cleanSessionTitle(title: string): string {
@@ -8187,7 +8271,7 @@ function cleanSessionTitle(title: string): string {
  * (`@deepseek-ai/dsh-api-session-controller`, the function `sessions.fork`
  * applies when the GUI passes `increaseTitle: true`). Replicated rather than
  * imported because the bridge carries no runtime `@deepseek-ai/*` dependency —
- * and replicated EXACTLY so a WeChat fork names its child the same way a GUI
+ * and replicated EXACTLY so a DingTalk fork names its child the same way a GUI
  * fork does. Without it the child inherits the parent's `session/title` event
  * through the fork seed and the two read as duplicates in every list.
  */
@@ -8211,7 +8295,7 @@ function increasedForkTitle(title: string): string {
  * the native-backed flavor, so this resolves trailing separators, `.` /
  * `..` segments, mixed `/` `\` separators, symlinks AND letter case — the
  * same normalization that decides workspace membership and session
- * accounting on the host side. WeChat lists therefore group identically to
+ * accounting on the host side. DingTalk lists therefore group identically to
  * the GUI sidebar.
  *
  * Note this is deliberately NOT the callback/`realpathSync` flavor, which
@@ -8246,27 +8330,20 @@ function isPathInside(root: string, target: string): boolean {
 }
 
 /**
- * Pick the WeChat upload media type for a file name: images and videos use
- * their native types so the WeChat client renders them inline instead of as
- * a file attachment that must be opened. Everything else stays a file.
+ * Pick the DingTalk attachment kind for a file name: images render inline in
+ * the chat, everything else goes out as a file card the user opens.
  *
- * Voice is deliberately absent. The iLink bot channel has no renderer for
- * `type=3` voice bubbles: a VOICE upload is accepted by the server (`ret: 0`,
- * audited as sent) and then dropped whole by the WeChat client — no bubble,
- * no placeholder, no error (issue #17, eight `voice_item` variants tried).
- * Adding `.silk` or an audio extension here would therefore not fail loudly,
- * it would silently lose messages. Audio goes out as FILE; an mp3 opens and
- * plays fine in WeChat.
+ * Audio is deliberately a FILE. DingTalk's robot message set has no voice
+ * bubble for bots, so pretending otherwise would not fail loudly — it would
+ * silently lose the message. An mp3 sent as a file opens and plays in the
+ * client.
  */
-function mediaTypeForFile(fileName: string): 1 | 2 | 3 | 4 {
-  const ext = fileName.split(".").pop()?.toLowerCase() ?? "";
-  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "svg"].includes(ext)) {
-    return UploadMediaType.IMAGE;
-  }
-  if (["mp4", "mov", "avi", "mkv", "webm", "flv", "wmv", "m4v"].includes(ext)) {
-    return UploadMediaType.VIDEO;
-  }
-  return UploadMediaType.FILE;
+function mediaKindForFile(fileName: string): "image" | "video" | "file" {
+  const extension = (fileName.split(".").pop() ?? "").toLowerCase();
+  if (["png", "jpg", "jpeg", "gif", "webp", "bmp"].includes(extension)) return "image";
+  if (["mp4", "mov", "avi", "mkv"].includes(extension)) return "video";
+  return "file";
+
 }
 
 /** Compact token formatting: 128000 → "128k", 3500 → "3.5k", 900 → "900". */

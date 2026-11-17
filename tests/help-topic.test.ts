@@ -21,6 +21,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -28,16 +29,23 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 import { helpCatalog } from "../src/help-catalog.js";
 import { formatHelp, helpTopicBlock } from "../src/bridge/slash.js";
 
@@ -75,33 +83,23 @@ function makeBridge(opts: { agent: { agent: unknown; received: unknown[] }; comm
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   cfg.mergeSilenceMs = 0;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   if (opts.commands) bridge.attachCommands(opts.commands as never);
   return bridge;
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
-async function send(bridge: WeChatDSHBridge, text: string) {
+async function send(bridge: DingTalkDSHBridge, text: string) {
   await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-    wechatTextMessage(text),
+    dingtalkTextMessage(text),
   );
 }
 
@@ -109,7 +107,7 @@ async function send(bridge: WeChatDSHBridge, text: string) {
 function lastReply(): string {
   const calls = sendTextMessage.mock.calls;
   if (calls.length === 0) return "";
-  return (calls[calls.length - 1]! as [string, string])[1];
+  return (calls[calls.length - 1]! as [string, unknown])[0] as string;
 }
 
 describe("/help <命令>", () => {
@@ -170,7 +168,7 @@ describe("/help <命令>", () => {
     // /help" denies the one thing the user asked for; the reply has to name
     // the bad topic AND still show what is available.
     expect(reply).toContain("没有 /nope 这条命令");
-    expect(reply).toContain("DSH 微信助手 · 指令帮助");
+    expect(reply).toContain("DSH 钉钉助手 · 指令帮助");
     expect(reply).not.toContain("未知命令");
     // Never forwarded to the agent: the user wanted help, not an answer.
     expect(mock.received).toHaveLength(0);
@@ -193,7 +191,7 @@ describe("/help <命令>", () => {
     await send(bridge, "/help me write a test");
     const reply = lastReply();
     expect(reply).toContain("没有 /me write a test 这条命令");
-    expect(reply).toContain("DSH 微信助手 · 指令帮助");
+    expect(reply).toContain("DSH 钉钉助手 · 指令帮助");
     expect(reply).not.toContain("未知命令");
     expect(mock.received).toHaveLength(0);
   });

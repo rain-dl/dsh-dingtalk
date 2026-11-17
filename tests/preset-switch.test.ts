@@ -1,19 +1,27 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DshOps } from "../src/dsh/ops.js";
 import { AgentStore } from "../src/dsh/sessions.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 const { sendTextMessage } = vi.hoisted(() => ({ sendTextMessage: vi.fn().mockResolvedValue(undefined) }));
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage,
   sendMediaMessage: vi.fn(),
   splitText: (text: string) => [text],
 }));
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 
 function context(services: Record<string, unknown>) {
   return { get: (name: string) => services[name], on: () => () => {} };
@@ -151,29 +159,25 @@ function makeBridge(options: {
     sessionProjections: projections,
     ...(!options.missingSettings ? { settings } : {}),
   });
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-preset-switch-"));
   temporaryDirs.push(cfg.storageDir);
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   const harness = bridge as unknown as {
     token: unknown;
     state: { ensureUser(userId: string, cwd: string): unknown; update(userId: string, patch: unknown): void };
     handleMessage(message: unknown): Promise<void>;
   };
-  harness.token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "u", savedAt: "" };
+  harness.credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   harness.state.ensureUser("u1", "C:\\work");
   if (!options.noSession) harness.state.update("u1", { sessionId: agent.id });
   return { harness, settings, recompose, select, resume, presets, agent, append };
 }
 
 async function run(harness: { handleMessage(message: unknown): Promise<void> }, text: string) {
-  await harness.handleMessage({
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  });
-  return sendTextMessage.mock.calls.map((call) => String(call[1])).join("\n");
+  await harness.handleMessage(inboundText(text));
+  return sendTextMessage.mock.calls.map((call) => String(call[0])).join("\n");
 }
 
 describe("WeChat /preset switch — session-scoped, before the first turn", () => {

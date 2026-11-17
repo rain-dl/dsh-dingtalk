@@ -365,7 +365,7 @@ describe("isBypassSlashCommand", () => {
 
 describe("StateStore", () => {
   it("persists and reloads user state", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       const store = new StateStore(dir);
       const user = store.ensureUser("u1", "C:\\work");
@@ -384,7 +384,7 @@ describe("StateStore", () => {
   });
 
   it("new users inherit the global silent default", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       const store = new StateStore(dir);
       expect(store.ensureUser("u1", "C:\\work").silent).toBe(false);
@@ -395,14 +395,13 @@ describe("StateStore", () => {
   });
 
   it("persists and reloads the single-peer outbound snapshot", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       const store = new StateStore(dir);
       store.ensureUser("u1", "C:\\work");
       store.setOutbound({
         version: 1,
         peerUserId: "u1",
-        messageCount: 6,
         queue: [
           { kind: "text", text: "pending" },
           { kind: "file", filePath: "C:\\tmp\\a.png", fileName: "a.png" },
@@ -410,7 +409,6 @@ describe("StateStore", () => {
       });
 
       const reloaded = new StateStore(dir).outbound();
-      expect(reloaded?.messageCount).toBe(6);
       expect(reloaded?.queue).toEqual([
         { kind: "text", text: "pending" },
         { kind: "file", filePath: "C:\\tmp\\a.png", fileName: "a.png" },
@@ -421,16 +419,15 @@ describe("StateStore", () => {
   });
 
   it("normalizes malformed outbound state and keeps the whole bounded queue", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       const queue = Array.from({ length: 105 }, (_, i) => ({ kind: "text", text: `m${i}` }));
       queue.splice(10, 0, { kind: "bogus", text: "bad" });
       fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
         users: {},
-        outbound: { version: 1, peerUserId: "u1", messageCount: 99, queue },
+        outbound: { version: 1, peerUserId: "u1", queue },
       }), "utf-8");
       const outbound = new StateStore(dir).outbound();
-      expect(outbound?.messageCount).toBe(10);
       // R3: the reload cap is the runtime HARD ceiling (400), not the 100-entry
       // soft cap. Keeping only the last 100 silently discarded items 101–400
       // of a legitimately full queue on every restart. The malformed entry is
@@ -444,12 +441,12 @@ describe("StateStore", () => {
   });
 
   it("still truncates a queue larger than the runtime hard ceiling", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       const queue = Array.from({ length: MAX_OUTBOUND_QUEUE_HARD + 25 }, (_, i) => ({ kind: "text", text: `m${i}` }));
       fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
         users: {},
-        outbound: { version: 1, peerUserId: "u1", messageCount: 1, queue },
+        outbound: { version: 1, peerUserId: "u1", queue },
       }), "utf-8");
       const outbound = new StateStore(dir).outbound();
       expect(outbound?.queue).toHaveLength(MAX_OUTBOUND_QUEUE_HARD);
@@ -461,7 +458,7 @@ describe("StateStore", () => {
   });
 
   it("clearUsers drops every persisted WeChat user", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       const store = new StateStore(dir);
       store.ensureUser("u1", "C:\\work");
@@ -475,7 +472,7 @@ describe("StateStore", () => {
   });
 
   it("legacy state without outbound starts with an empty outbound snapshot", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ users: {} }), "utf-8");
       expect(new StateStore(dir).outbound()).toBeUndefined();
@@ -485,7 +482,7 @@ describe("StateStore", () => {
   });
 
   it("corrupt state file falls back to fresh state", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-state-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-state-"));
     try {
       fs.writeFileSync(path.join(dir, "state.json"), "{ not json", "utf-8");
       const store = new StateStore(dir);

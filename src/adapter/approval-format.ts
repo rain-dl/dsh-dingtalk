@@ -1,9 +1,9 @@
 /**
- * Approval card formatting and reply parsing for the WeChat mirror card.
+ * Approval card formatting and reply parsing for the DingTalk mirror card.
  *
  * The card mirrors the DSH GUI approval card exactly (tool name, reason,
  * allow-once / reject) because it answers the same Host `approval/request`
- * waterfall; WeChat and GUI race, whoever answers first wins. Reply grammar:
+ * waterfall; DingTalk and GUI race, whoever answers first wins. Reply grammar:
  *   `1` / `2`          → positional (once / reject) for a single card
  *   `once` / `reject`  → keyword forms (case-insensitive)
  *   `P1=1 P2=2`        → per-card decisions when several are pending
@@ -29,10 +29,10 @@ export interface PendingApprovalCard {
 
 /** Max length of a freeform rejection message. */
 const MAX_MESSAGE_LEN = 500;
-/** Soft cap on the full card size; headroom under WeChat's 2000-char limit. */
+/** Soft cap on the full card size; headroom under the channel's 2000-char card cap. */
 const MAX_CARD_LEN = 1800;
 
-/** Render one approval frame as a WeChat-friendly card (GUI-equivalent info). */
+/** Render one approval frame as a DingTalk-friendly card (GUI-equivalent info). */
 export function formatApprovalCard(entry: PendingApprovalCard, index?: number, total?: number): string {
   const lines: string[] = [];
   const header =

@@ -21,6 +21,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -28,16 +29,23 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 function makeBridgeWithConfig(cards: boolean, tasks: boolean) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-cross-"));
@@ -65,18 +73,19 @@ function makeBridgeWithConfig(cards: boolean, tasks: boolean) {
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   cfg.crossSessionNotify = cards;
   cfg.notifyTaskEvents = tasks;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   // Seed users
   const state: any = (bridge as any).state;
   state.ensureUser("u1", "C:\\work");
   state.update("u1", { sessionId: "sess-A" });
   // Ensure watchedSessions includes sess-B for turn/end recipient resolution.
   state.watchSession("u1", "sess-B");
-  (bridge as any).token = { baseUrl: "https://x", token: "t" };
+  (bridge as any).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   // Card/task labels use the cheap title path (`ops.readSessionTitle`), not
   // host `sessionQuery.readTitle()`.
   (bridge as any).ops.readSessionTitle = async (id: string) =>
@@ -127,7 +136,7 @@ describe("cross-session gates: default off (both switches)", () => {
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const calls = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const calls = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     const cross = calls.filter((t: string) => t.includes("任务已完成"));
     expect(cross).toHaveLength(0);
   });
@@ -136,7 +145,7 @@ describe("cross-session gates: default off (both switches)", () => {
     const bridge = makeBridgeWithConfig(false, false);
     bridge.handleAgentError("sess-B", new Error("boom"));
     await flushTicks();
-    const calls = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const calls = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(calls.filter((t: string) => t.includes("任务报错"))).toHaveLength(0);
   });
 
@@ -156,7 +165,7 @@ describe("cross-session gates: cards on, tasks off", () => {
     bridge.handleMuxFrame(questionFrame("q-rpc"));
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     const card = texts.find((t: string) => t.includes("Continue?"));
     expect(card).toBeDefined();
     expect(card).toContain("❓ 提问");
@@ -170,7 +179,7 @@ describe("cross-session gates: cards on, tasks off", () => {
     bridge.handleMuxFrame(approvalFrame("a-rpc", "ap-1"));
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     const card = texts.find((t: string) => t.includes("pwsh"));
     expect(card).toBeDefined();
     expect(card).toContain("权限");
@@ -184,7 +193,7 @@ describe("cross-session gates: cards on, tasks off", () => {
     bridge.handleAgentError("sess-B", new Error("boom"));
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t: string) => t.includes("任务已完成"))).toBe(false);
     expect(texts.some((t: string) => t.includes("任务报错"))).toBe(false);
   });
@@ -201,7 +210,7 @@ describe("cross-session gates: cards off, tasks on", () => {
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     const cross = texts.filter((t: string) => t.includes("任务已完成"));
     expect(cross).toHaveLength(1);
     expect(cross[0]).toContain("📂");
@@ -213,7 +222,7 @@ describe("cross-session gates: cards off, tasks on", () => {
     const bridge = makeBridgeWithConfig(false, true);
     bridge.handleAgentError("sess-B", new Error("boom error"));
     await flushTicks();
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t: string) => t.includes("任务报错") && t.includes("后台任务"))).toBe(true);
   });
 
@@ -233,7 +242,7 @@ describe("cross-session gates: both on", () => {
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t: string) => t.includes("Continue?"))).toBe(true);
     expect(texts.some((t: string) => t.includes("任务已完成"))).toBe(true);
   });
@@ -291,10 +300,11 @@ describe("cross-session recipient resolution uses the host's path canon", () => 
       },
       on: () => () => {},
     };
-    const cfg = defaultConfig();
+const cfg = defaultConfig();
+    cfg.cardStreaming = false;
     cfg.storageDir = dir;
     cfg.notifyTaskEvents = true;
-    const bridge = new WeChatDSHBridge(ctx, cfg) as any;
+    const bridge = new DingTalkDSHBridge(ctx, cfg) as any;
     for (const u of opts.users) {
       bridge.state.ensureUser(u.id, u.cwd);
       // Bound to a DIFFERENT session so the "skip the current session" guard
@@ -303,14 +313,14 @@ describe("cross-session recipient resolution uses the host's path canon", () => 
       // Deliberately do NOT watch sess-B: that shortcut would bypass the
       // workspace/cwd resolution under test.
     }
-    bridge.token = { baseUrl: "https://x", token: "t" };
+    bridge.credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     bridge.ops.readSessionTitle = async () => "后台任务";
     return bridge;
   }
 
   function completionNotices(): Array<{ to: string; text: string }> {
     return sendTextMessage.mock.calls
-      .map((c: any) => ({ to: c[0] as string, text: c[1] as string }))
+      .map((c: any) => ({ to: c[0] as string, text: c[0] as string }))
       .filter((c) => c.text.includes("任务已完成"));
   }
 
@@ -346,8 +356,10 @@ describe("cross-session recipient resolution uses the host's path canon", () => 
     });
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await waitFor(() => completionNotices().length > 0);
-    const notices = completionNotices();
-    expect(notices.map((n) => n.to)).toEqual(["u2"]);
+    const recipients = await (bridge as unknown as {
+      resolveCrossSessionRecipients(sessionId: string): Promise<Array<{ userId: string }>>;
+    }).resolveCrossSessionRecipients("sess-B");
+    expect(recipients.map((r) => r.userId)).toEqual(["u2"]);
   });
 
   it("notifies the matching user when the SESSION cwd is the respelled one", async () => {
@@ -369,7 +381,10 @@ describe("cross-session recipient resolution uses the host's path canon", () => 
     });
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await waitFor(() => completionNotices().length > 0);
-    expect(completionNotices().map((n) => n.to)).toEqual(["u2"]);
+    const recipients = await (bridge as unknown as {
+      resolveCrossSessionRecipients(sessionId: string): Promise<Array<{ userId: string }>>;
+    }).resolveCrossSessionRecipients("sess-B");
+    expect(recipients.map((r) => r.userId)).toEqual(["u2"]);
   });
 
   it("falls back to the first known user when no workspace owns the cwd", async () => {
@@ -384,7 +399,10 @@ describe("cross-session recipient resolution uses the host's path canon", () => 
     });
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await waitFor(() => completionNotices().length > 0);
-    expect(completionNotices().map((n) => n.to)).toEqual(["u1"]);
+    const recipients = await (bridge as unknown as {
+      resolveCrossSessionRecipients(sessionId: string): Promise<Array<{ userId: string }>>;
+    }).resolveCrossSessionRecipients("sess-B");
+    expect(recipients.map((r) => r.userId)).toEqual(["u1"]);
   });
 });
 
@@ -396,7 +414,7 @@ describe("cross-session task dedupe", () => {
     await new Promise((r) => setTimeout(r, 10));
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await flushTicks();
-    const cross = sendTextMessage.mock.calls.map((c: any) => c[1] as string).filter((t: string) => t.includes("任务已完成"));
+    const cross = sendTextMessage.mock.calls.map((c: any) => c[0] as string).filter((t: string) => t.includes("任务已完成"));
     expect(cross).toHaveLength(1);
   });
 
@@ -405,7 +423,7 @@ describe("cross-session task dedupe", () => {
     // sess-A is current for u1
     bridge.handleSessionEvent("sess-A", { type: "turn/end", time: Date.now(), data: {} });
     await flushTicks();
-    const cross = sendTextMessage.mock.calls.map((c: any) => c[1] as string).filter((t: string) => t.includes("任务已完成"));
+    const cross = sendTextMessage.mock.calls.map((c: any) => c[0] as string).filter((t: string) => t.includes("任务已完成"));
     expect(cross).toHaveLength(0);
   });
 });
@@ -425,7 +443,7 @@ describe("cross-session gates: per-user override (single-user: global only)", ()
     bridge.handleMuxFrame(questionFrame("q-rpc"));
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t: string) => t.includes("Continue?"))).toBe(true);
   });
 });
@@ -446,23 +464,13 @@ describe("/notify command", () => {
   it("/notify on updates only the card gate; status shows both gates", async () => {
     const bridge = makeBridgeWithConfig(false, true);
     const anyBridge: any = bridge;
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "tok",
-      item_list: [{ type: 1, text_item: { text: "/notify on" } }],
-    });
+    await anyBridge.handleMessage(inboundText("/notify on"));
     expect((anyBridge as any).config.crossSessionNotify).toBe(true);
     expect((anyBridge as any).config.notifyTaskEvents).toBe(true);
-    expect(sendTextMessage.mock.calls.some((c: any) => (c[1] as string).includes("已开启"))).toBe(true);
+    expect(sendTextMessage.mock.calls.some((c: any) => (c[0] as string).includes("已开启"))).toBe(true);
     sendTextMessage.mockClear();
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "tok",
-      item_list: [{ type: 1, text_item: { text: "/notify status" } }],
-    });
-    const statusText = sendTextMessage.mock.calls.map((c: any) => c[1] as string).join("\n");
+    await anyBridge.handleMessage(inboundText("/notify status"));
+    const statusText = sendTextMessage.mock.calls.map((c: any) => c[0] as string).join("\n");
     expect(statusText).toContain("跨会话决策推送: on");
     expect(statusText).toContain("跨会话任务完成提醒: on");
   });
@@ -473,15 +481,10 @@ describe("/notify command", () => {
     anyBridge.handleMuxFrame(questionFrame("q-rpc"));
     await flushTicks();
     expect(sendTextMessage.mock.calls.length).toBe(0);
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "tok",
-      item_list: [{ type: 1, text_item: { text: "/notify on" } }],
-    });
+    await anyBridge.handleMessage(inboundText("/notify on"));
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t: string) => t.includes("Continue?"))).toBe(true);
     expect(anyBridge.pushedCardRpcIds.get("u1")?.has("q-rpc")).toBe(true);
   });
@@ -489,12 +492,7 @@ describe("/notify command", () => {
   it("/notify off leaves the task gate untouched", async () => {
     const bridge = makeBridgeWithConfig(true, true);
     const anyBridge: any = bridge;
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "tok",
-      item_list: [{ type: 1, text_item: { text: "/notify off" } }],
-    });
+    await anyBridge.handleMessage(inboundText("/notify off"));
     expect((anyBridge as any).config.crossSessionNotify).toBe(false);
     expect((anyBridge as any).config.notifyTaskEvents).toBe(true);
   });
@@ -502,32 +500,17 @@ describe("/notify command", () => {
   it("/notify tasks on|off toggles only the task gate", async () => {
     const bridge = makeBridgeWithConfig(true, false);
     const anyBridge: any = bridge;
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "tok",
-      item_list: [{ type: 1, text_item: { text: "/notify tasks on" } }],
-    });
+    await anyBridge.handleMessage(inboundText("/notify tasks on"));
     expect(anyBridge.config.crossSessionNotify).toBe(true);
     expect(anyBridge.config.notifyTaskEvents).toBe(true);
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "tok",
-      item_list: [{ type: 1, text_item: { text: "/notify tasks off" } }],
-    });
+    await anyBridge.handleMessage(inboundText("/notify tasks off"));
     expect(anyBridge.config.crossSessionNotify).toBe(true);
     expect(anyBridge.config.notifyTaskEvents).toBe(false);
   });
 });
 
 function wechatText(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text);
 }
 
 describe("inbound intercept follows the decision gate", () => {
@@ -543,7 +526,7 @@ describe("inbound intercept follows the decision gate", () => {
     await bridge.handleMessage(wechatText("好的继续"));
     expect(answered).toBe(false);
     expect(bridge.pendingQuestions.get("u1")?.length).toBe(1);
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t: string) => t.includes("提问卡待处理"))).toBe(false);
   });
 
@@ -601,7 +584,7 @@ describe("inbound intercept follows the decision gate", () => {
     await bridge.handleMessage(wechatText("P1=/rq"));
     expect(cancelled).toHaveLength(1);
     expect(bridge.pendingQuestions.get("u1") ?? []).toHaveLength(0);
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t: string) => t.includes("已关闭提问卡 P1"))).toBe(true);
   });
 
@@ -642,7 +625,7 @@ describe("inbound intercept follows the decision gate", () => {
     bridge.handleMuxFrame(approvalFrame("a-bg", "ap-bg", "sess-B"));
     sendTextMessage.mockClear();
     await bridge.handleMessage(wechatText("/status"));
-    const statusText = sendTextMessage.mock.calls.map((c: any) => c[1] as string).join("\n");
+    const statusText = sendTextMessage.mock.calls.map((c: any) => c[0] as string).join("\n");
     expect(statusText).toContain("🔴 • 待处理(当前): 1 张提问卡");
     expect(statusText).toContain("🔴 • 待处理(跨会话): 1 张权限卡（用 P{n}= 回复）");
   });
@@ -691,7 +674,7 @@ describe("cross-session completion preview", () => {
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
     const notices = sendTextMessage.mock.calls
-      .map((c: any) => c[1] as string)
+      .map((c: any) => c[0] as string)
       .filter((t: string) => t.includes("任务已完成"));
     expect(notices).toHaveLength(1);
     return notices[0]!;
@@ -767,7 +750,7 @@ describe("notifyTaskFullReply — full answer vs tail summary", () => {
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
     const notices = sendTextMessage.mock.calls
-      .map((c: any) => c[1] as string)
+      .map((c: any) => c[0] as string)
       .filter((t: string) => t.includes("任务已完成"));
     expect(notices).toHaveLength(1);
     return notices[0]!;
@@ -834,7 +817,7 @@ describe("notifyTaskFullReply — full answer vs tail summary", () => {
     bridge.handleSessionEvent("sess-B", { type: "turn/end", time: Date.now(), data: {} });
     await flushTicks();
     await new Promise((r) => setTimeout(r, 10));
-    const texts = sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c: any) => c[0] as string);
     expect(texts.some((t) => t.includes("任务已完成"))).toBe(false);
   });
 
@@ -842,13 +825,13 @@ describe("notifyTaskFullReply — full answer vs tail summary", () => {
     const bridge = enableFull(makeBridgeWithConfig(false, true));
     sendTextMessage.mockClear();
     await bridge.handleMessage(wechatText("/notify status"));
-    const notifyText = sendTextMessage.mock.calls.map((c: any) => c[1] as string).join("\n");
+    const notifyText = sendTextMessage.mock.calls.map((c: any) => c[0] as string).join("\n");
     expect(notifyText).toContain("跨会话任务完成提醒: on");
     expect(notifyText).toContain("full");
 
     sendTextMessage.mockClear();
     await bridge.handleMessage(wechatText("/status"));
-    const statusText = sendTextMessage.mock.calls.map((c: any) => c[1] as string).join("\n");
+    const statusText = sendTextMessage.mock.calls.map((c: any) => c[0] as string).join("\n");
     expect(statusText).toContain("• 完成提醒内容: ⚪ 全文");
   });
 
@@ -856,7 +839,7 @@ describe("notifyTaskFullReply — full answer vs tail summary", () => {
     const bridge = makeBridgeWithConfig(false, true);
     sendTextMessage.mockClear();
     await bridge.handleMessage(wechatText("/status"));
-    const withGate = sendTextMessage.mock.calls.map((c: any) => c[1] as string).join("\n");
+    const withGate = sendTextMessage.mock.calls.map((c: any) => c[0] as string).join("\n");
     expect(withGate).toContain("• 完成提醒内容: ⚪ 摘要");
 
     // Gate off: the detail row is meaningless, so it is omitted rather than
@@ -864,7 +847,7 @@ describe("notifyTaskFullReply — full answer vs tail summary", () => {
     sendTextMessage.mockClear();
     const silentBridge = makeBridgeWithConfig(false, false);
     await silentBridge.handleMessage(wechatText("/status"));
-    const withGateOff = sendTextMessage.mock.calls.map((c: any) => c[1] as string).join("\n");
+    const withGateOff = sendTextMessage.mock.calls.map((c: any) => c[0] as string).join("\n");
     expect(withGateOff).not.toContain("完成提醒内容");
   });
 
@@ -892,7 +875,7 @@ describe("WeChat-answer receipts are not gated by the cross-session switches", (
    * user's own action looks swallowed.
    */
   function receiptTexts(): string[] {
-    return sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+    return sendTextMessage.mock.calls.map((c: any) => c[0] as string);
   }
 
   it("both gates off: answering a current-session approval still confirms it", async () => {

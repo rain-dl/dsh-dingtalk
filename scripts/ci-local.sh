@@ -40,7 +40,7 @@ case "$node_bin" in
 esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-work="$(mktemp -d "${TMPDIR:-/tmp}/dsh-wechat-ci-XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/dsh-dingtalk-ci-XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 echo "=== source: $root"

@@ -4,31 +4,32 @@ import os from "node:os";
 import path from "node:path";
 
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
-vi.mock("../src/weixin/send.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/weixin/send.js")>();
+vi.mock("../src/dingtalk/send.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/send.js")>();
   return { ...actual, sendTextMessage: (...args: unknown[]) => sendTextMessage(...args), sendMediaMessage: vi.fn() };
 });
-vi.mock("../src/weixin/api.js", () => ({
-  sendTyping: async () => {}, getConfig: async () => ({ typing_ticket: "tk" }),
-  isSessionTimeoutError: () => false, isMessageLimitError: () => false, isInvalidRequestError: () => false,
-}));
-vi.mock("../src/weixin/auth.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../src/weixin/auth.js")>(), login: () => new Promise(() => {}),
-}));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
 
-let bridge: WeChatDSHBridge;
+let bridge: DingTalkDSHBridge;
 let dir: string;
 let seq: number;
 /** The real runtime allocates a NEW revision for every emitted frame. */
 let rev: number;
 const nextRev = () => ++rev;
 type Internals = {
-  token: unknown; config: { workSteps: string; textChunkLimit: number };
+  credentials: unknown; config: { workSteps: string; textChunkLimit: number };
   state: { ensureUser(u: string, cwd: string): unknown; update(u: string, patch: unknown): void };
-  outboundSerial: Promise<void>; wechatMsgCount: number; outboundCache: Array<{ kind: string; text?: string }>;
+  outboundSerial: Promise<void>; outboundCache: Array<{ kind: string; text?: string }>;
   sendReply(u: string, text: string): Promise<void>; flushPending(u: string, opts?: { silent: boolean }): Promise<void>;
   processes: Map<string, unknown>; conciseBuffers: Map<string, string[]>;
 };
@@ -37,16 +38,16 @@ const emit = (type: string, data: unknown, session = "s1") => bridge.handleSessi
 const assistant = (...content: Array<{ type: string; text?: string; [key: string]: unknown }>) => emit("assistant/message", { turn: 1, step: 1, message: { content } });
 const call = (id = "c1", name = "read") => emit("tool/call", { turn: 1, step: 1, callId: id, name, arguments: '{"file_path":"src/foo_bar.ts"}' });
 const result = (id = "c1", text = "读取完成") => emit("tool/result", { turn: 1, step: 1, message: { toolCallId: id, content: [{ type: "text", text }] } });
-const texts = () => sendTextMessage.mock.calls.map((c) => String(c[1]));
+const texts = () => sendTextMessage.mock.calls.map((c) => String(c[0]));
 
 beforeEach(() => {
   vi.clearAllMocks(); sendTextMessage.mockReset().mockResolvedValue(undefined);
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "wx-process-"));
   // Merge window off (0ms): this suite drives logout/relogin transitions and
   // needs every message to dispatch immediately.
-  bridge = new WeChatDSHBridge({ get: () => undefined, on: () => () => {} }, { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 0 });
+  bridge = new DingTalkDSHBridge({ get: () => undefined, on: () => () => {} }, { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 0 });
   b().state.ensureUser("u1", "C:\\work"); b().state.update("u1", { sessionId: "s1" });
-  b().token = { baseUrl: "https://gw", token: "t" }; seq = 0; rev = 0;
+  b().credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" }; seq = 0; rev = 0;
 });
 afterEach(async () => { await bridge.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
 
@@ -203,13 +204,15 @@ describe("grouped process delivery", () => {
     await pending; await b().outboundSerial;
   });
 
-  it("rate limiting parks the whole group before prose and /next flushes in order", async () => {
-    b().wechatMsgCount = 10;
+  it("a disconnected stream parks the whole group before prose and /next flushes in order", async () => {
+    // DingTalk has no per-window send cap; the parking case left is "the long
+    // connection is down", which parks EVERY outbound item in FIFO order.
+    b().streamDown = true;
     assistant({ type: "reasoning", text: "分析" }); call(); result(); assistant({ type: "text", text: "最终回复" });
     await b().outboundSerial;
     expect(sendTextMessage).not.toHaveBeenCalled(); expect(b().outboundCache).toHaveLength(2);
     expect(b().outboundCache[0]!.text).toContain("思考 ·"); expect(b().outboundCache[1]!.text).toBe("最终回复");
-    b().wechatMsgCount = 0; await b().flushPending("u1", { silent: true });
+    b().streamDown = false; await b().flushPending("u1", { silent: true });
     expect(texts()[0]).toContain("思考 ·"); expect(texts()[1]).toBe("最终回复");
   });
 
@@ -226,17 +229,17 @@ describe("grouped process delivery", () => {
     b().config.textChunkLimit = 20;
     const first = b().sendReply("u1", "a".repeat(45)); const second = b().sendReply("u1", "later");
     await Promise.all([first, second]); expect(texts().at(-1)).toBe("later");
-    // `splitText` now numbers multi-segment bodies, so the prose arrives as
-    // `（i/n）…` pieces (all four before the later reply, in order). Compare
-    // the recovered body, not the raw join.
-    const prose = texts().slice(0, -1).join("").replace(/（\d+\/\d+）\s*/g, "");
+    // `splitText` splits on the chunk limit without numbering the pieces
+    // (DingTalk cards carry no "（i/n）" prefix), and every piece lands before
+    // the later reply.
+    const prose = texts().slice(0, -1).join("");
     expect(prose).toBe("a".repeat(45));
-    expect(texts().slice(0, -1)).toHaveLength(4);
+    expect(texts().slice(0, -1)).toHaveLength(3);
   });
 
   it("does not retain offline/unbound process and clears output on disposal/error", async () => {
-    b().token = null; assistant({ type: "reasoning", text: "离线" }); call(); expect(b().processes.size).toBe(0);
-    b().token = { baseUrl: "https://gw", token: "t" };
+    b().credentials = null; assistant({ type: "reasoning", text: "离线" }); call(); expect(b().processes.size).toBe(0);
+    b().credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     emit("assistant/message", { message: { content: [{ type: "reasoning", text: "其它会话" }] } }, "s2");
     expect(b().processes.size).toBe(0);
     assistant({ type: "reasoning", text: "应清理" }); bridge.clearSessionOutput("s1");
@@ -274,7 +277,7 @@ describe("grouped process delivery", () => {
     assistant({ type: "reasoning", text: "旧思考" });
     await bridge.logout();
     b().state.ensureUser("u1", "C:\\work"); b().state.update("u1", { sessionId: "s1" });
-    b().token = { baseUrl: "https://gw", token: "new" };
+    b().credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     await queued; emit("turn/end", {}); await b().outboundSerial;
     expect(texts()).toEqual([]); expect(b().processes.size).toBe(0);
   });

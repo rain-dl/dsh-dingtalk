@@ -10,29 +10,23 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: vi.fn().mockResolvedValue(undefined),
   sendMediaMessage: vi.fn().mockResolvedValue(undefined),
   splitText: (text: string) => [text],
 }));
 
-vi.mock("../src/weixin/api.js", () => ({
-  sendTyping: () => Promise.resolve(undefined),
-  getConfig: () => Promise.resolve({ typing_ticket: "tk" }),
-  isSessionTimeoutError: () => false,
-  isMessageLimitError: () => false,
-  isInvalidRequestError: () => false,
-}));
-
-vi.mock("../src/weixin/auth.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/weixin/auth.js")>();
-  return {
-    ...actual,
-    login: () => new Promise(() => {}),
-  };
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
 });
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// (No auth module: the Stream connection replaced the iLink login flow.)
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
 import { sessionIdFrom } from "../src/index.js";
 
@@ -41,7 +35,7 @@ function makeBridge() {
   const ctx = { get: () => undefined, on: () => () => {} };
   const cfg = defaultConfig();
   cfg.storageDir = dir;
-  return new WeChatDSHBridge(ctx, cfg);
+  return new DingTalkDSHBridge(ctx, cfg);
 }
 
 describe("sessionIdFrom", () => {

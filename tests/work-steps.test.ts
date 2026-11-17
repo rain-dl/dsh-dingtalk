@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -12,14 +13,22 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import {
   defaultConfig,
   normalizeWorkSteps,
@@ -32,7 +41,6 @@ import {
   isMistypedLocalCommand,
   parseWorkStepsCommand,
 } from "../src/bridge/slash.js";
-import { MessageType } from "../src/weixin/types.js";
 
 const live: any[] = [];
 const IDLE_MS = 20;
@@ -63,25 +71,20 @@ function makeBridge(patch: Record<string, unknown> = {}) {
     },
     on: () => () => {},
   };
-  const bridge = new WeChatDSHBridge(ctx, cfg, undefined, store);
+  const bridge = new DingTalkDSHBridge(ctx, cfg, undefined, store);
   const state: any = (bridge as any).state;
   state.ensureUser("u1", "C:\\work");
   state.update("u1", { sessionId: "sess-A" });
-  (bridge as any).token = { baseUrl: "https://x", token: "t" };
+  (bridge as any).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   (bridge as any).ops.readSessionTitle = async () => "当前会话";
   live.push(bridge);
   return { bridge: bridge as any, dir, store };
 }
 
 const send = (bridge: any, text: string) =>
-  bridge.handleMessage({
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ct",
-    item_list: [{ type: 1, text_item: { text } }],
-  } as any);
+  bridge.handleMessage(inboundText(text) as any);
 
-const texts = () => sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+const texts = () => sendTextMessage.mock.calls.map((c: any) => c[0] as string);
 const flushTicks = () => new Promise<void>((r) => setImmediate(r));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -118,7 +121,8 @@ afterEach(async () => {
 
 describe("workSteps config", () => {
   it("defaults to standard and keeps the minimal timings", () => {
-    const cfg = defaultConfig();
+const cfg = defaultConfig();
+    cfg.cardStreaming = false;
     expect(cfg.workSteps).toBe("standard");
     expect(cfg.finalOnlyIdleMs).toBe(45_000);
     expect(cfg.finalOnlyCeilingMs).toBe(600_000);

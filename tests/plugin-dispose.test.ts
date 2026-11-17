@@ -1,7 +1,7 @@
 /**
  * Host-contract hardening guards that only show up at the plugin boundary:
  *
- *   - `send_wechat` must be UNREGISTERED when the plugin is disposed. The
+ *   - `send_dingtalk` must be UNREGISTERED when the plugin is disposed. The
  *     registration's disposer used to be discarded, so a reload left the tool
  *     bound to a dead bridge.
  *   - the settings panel's `slots.inject` disposer must survive into the
@@ -48,7 +48,7 @@ async function applyPlugin() {
   return { host, stop, storageDir };
 }
 
-describe("A4: send_wechat registration is parked on a disposer", () => {
+describe("A4: send_dingtalk registration is parked on a disposer", () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
@@ -66,7 +66,7 @@ describe("A4: send_wechat registration is parked on a disposer", () => {
     const { host, storageDir } = await applyPlugin();
     try {
       expect(host.toolsRegister).toHaveBeenCalledTimes(1);
-      expect(host.toolsRegister.mock.calls[0]![0]).toMatchObject({ name: "send_wechat" });
+      expect(host.toolsRegister.mock.calls[0]![0]).toMatchObject({ name: "send_dingtalk" });
       // The effect body returned the unregister function; the host owns it now.
       expect(host.effects.length).toBeGreaterThan(0);
       expect(host.disposed).toEqual([]);
@@ -79,7 +79,7 @@ describe("A4: send_wechat registration is parked on a disposer", () => {
     const { host, storageDir } = await applyPlugin();
     try {
       for (const dispose of host.effects) dispose();
-      expect(host.disposed).toContain("send_wechat");
+      expect(host.disposed).toContain("send_dingtalk");
     } finally {
       fs.rmSync(storageDir, { recursive: true, force: true });
     }
@@ -90,8 +90,8 @@ describe("A5: the settings panel registration is parked too", () => {
   it("wraps slots.inject in ctx.effect and keeps the panel definition", () => {
     expect(client).toContain("ctx.effect(register)");
     expect(client).toContain('ctx.slots.inject("settings.section"');
-    expect(client).toContain('id: "wechat"');
-    expect(client).toContain('label: "WeChat"');
+    expect(client).toContain('id: "dingtalk"');
+    expect(client).toContain('label: "钉钉"');
   });
 
   it("falls back to the bare call when the kernel has no ctx.effect", () => {
@@ -148,7 +148,7 @@ describe("A5: the settings panel registration is parked too", () => {
     expect(injectKey).toBe("settings.section");
     expect(effectCalls).toBe(1);
     expect(registered).toEqual([
-      { name: "settings.section", id: "wechat", order: 40, label: "WeChat" },
+      { name: "settings.section", id: "dingtalk", order: 40, label: "钉钉" },
     ]);
   });
 });

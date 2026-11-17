@@ -1,5 +1,5 @@
 /**
- * DSH read/write operations behind the WeChat workspace/session/agent/model
+ * DSH read/write operations behind the DingTalk workspace/session/agent/model
  * commands. All service access goes through `ctx.get(...)` with undefined
  * checks — no runtime imports of `@deepseek-ai/*` packages.
  */
@@ -16,7 +16,7 @@ export type SettingsNamespace = string & { readonly __settingsNamespace?: undefi
  * `queue` = ordinary follow-up turn; `steer` = splice into the running turn at
  * the nearest step boundary. The value lives in the host configuration
  * (profile config in DSH 0.2, user-settings document in older hosts) — the exact field the GUI's General Settings
- * 「繁忙时 Enter 键行为」 row edits — so WeChat and the GUI always agree.
+ * 「繁忙时 Enter 键行为」 row edits — so DingTalk and the GUI always agree.
  */
 export type BusyEnterBehavior = "queue" | "steer";
 
@@ -218,7 +218,7 @@ export interface AgentDefaultModelService {
  * Remote operation the GUI model picker calls: it validates the route,
  * appends the durable `model/selection` event, installs the Session-local
  * selection, and saves the deployment default in the background. Calling it
- * from WeChat is what keeps both surfaces on ONE selection instead of the
+ * from DingTalk is what keeps both surfaces on ONE selection instead of the
  * bridge maintaining a second, request-only override.
  *
  * `fork` and `rename` are the two operations behind the GUI chat's
@@ -368,7 +368,7 @@ export interface CommandsService {
   /**
    * Mirrors `@deepseek-ai/dsh-commands.CommandRuntime.execute`. The host
    * signature is `(agent, line, images, signal)` — `images` is the composer
-   * attachment batch (always `[]` from WeChat; there is no composer), and
+   * attachment batch (always `[]` from DingTalk; there is no composer), and
    * `signal` is the UI request's cancellation signal. The previous 3-arg
    * shape put the signal in `images`'s slot, leaving `signal` undefined
    * inside the host and breaking every native command with
@@ -566,7 +566,7 @@ export class DshOps {
   }
 
   /**
-   * Pin one session through the host registry, so the GUI sidebar and WeChat
+   * Pin one session through the host registry, so the GUI sidebar and DingTalk
    * read one durable set. Never throws: the outcome is mapped for the caller's
    * wording (see {@link PinOutcome}).
    */
@@ -646,7 +646,7 @@ export class DshOps {
   /**
    * Latest `session/title` text. Does not call host `readTitle()` (that
    * inspects the complete validated log). Live events / projection cache /
-   * the raw-log fold used by `/s list` are enough for WeChat labels.
+   * the raw-log fold used by `/s list` are enough for DingTalk labels.
    */
   async readSessionTitle(sessionId: string, cwd?: string, header?: SessionHeader): Promise<string | undefined> {
     if (!sessionId) return undefined;
@@ -1240,7 +1240,7 @@ export class DshOps {
    * Route one model/effort switch through the Host session controller — the
    * same `session.selectModel` Remote the GUI picker submits. On success the
    * Host records `model/selection`, installs the selection for the next
-   * prompt assembly, and updates the default, so the GUI and WeChat see the
+   * prompt assembly, and updates the default, so the GUI and DingTalk see the
    * same value immediately (and a later GUI switch simply replaces it).
    *
    * Older hosts or minimal profiles without that service report
@@ -1294,7 +1294,7 @@ export class DshOps {
 
   /**
    * Persist the deployment-wide default preset — the exact selection the GUI
-   * settings page edits, so a change from WeChat shows up there and vice versa.
+   * settings page edits, so a change from DingTalk shows up there and vice versa.
    * Returns false when no settings provider is mounted or the write is refused.
    *
    * DSH 0.2 exposes `agent-preset-registry.selectedDefault` as a live settings
@@ -1325,7 +1325,7 @@ export class DshOps {
       }
       return true;
     } catch (err) {
-      console.error(`[dsh-wechat] save default preset failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] save default preset failed: ${String(err)}`);
       return false;
     }
   }
@@ -1417,7 +1417,7 @@ export class DshOps {
    * The global `commands` service (dsh-commands). Exposes `execute` to dispatch
    * slash commands through the same registry the GUI's command palette reads,
    * so the registered handler — including `command/run` ↔ `command/done`
-   * lifecycle events — runs unchanged for WeChat users.
+   * lifecycle events — runs unchanged for DingTalk users.
    */
   commands(): CommandsService | undefined {
     return this.get<CommandsService>("commands");
@@ -1429,7 +1429,7 @@ export class DshOps {
    * The `ctx.sessionProjections` registry (`@deepseek-ai/dsh-session-projection`).
    * Hosts the whole-value projections every domain plugin registers for a
    * session — plan mode (`key: 'plan'`), goal (`key: 'goal'`), and any
-   * future mode any third-party plugin adds. The WeChat bridge uses
+   * future mode any third-party plugin adds. The DingTalk bridge uses
    * `snapshot(agent.session)` to read the whole map at once and render
    * it in `/status`. Returns `undefined` when the registry is not
    * composed (e.g. minimal headless profiles) — the caller treats that
@@ -1458,7 +1458,7 @@ export class DshOps {
   /**
    * Persist the default permission preset into the DSH settings document
    * (`permission` namespace) — the exact document the GUI settings page's
-   * Permission row edits, so a change from WeChat shows up there and vice
+   * Permission row edits, so a change from DingTalk shows up there and vice
    * versa. New sessions pick it up natively (`pinInitialPermission`).
    * Returns false when no settings provider is mounted or the write is
    * refused.
@@ -1472,7 +1472,7 @@ export class DshOps {
       await settings.update("permission" as SettingsNamespace, { defaultPreset: presetName });
       return true;
     } catch (err) {
-      console.error(`[dsh-wechat] save default permission failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] save default permission failed: ${String(err)}`);
       return false;
     }
   }
@@ -1504,7 +1504,7 @@ export class DshOps {
   /**
    * Persist the busy-Enter behavior through the DSH settings service
    * (`ui-conversation` namespace) — the exact field the GUI settings page
-   * edits, so a switch from WeChat shows up there and vice versa. Returns
+   * edits, so a switch from DingTalk shows up there and vice versa. Returns
    * false when no settings provider is mounted or the write is refused.
    */
   async saveBusyEnter(next: BusyEnterBehavior): Promise<boolean> {
@@ -1514,7 +1514,7 @@ export class DshOps {
       await settings.update(BUSY_ENTER_NAMESPACE as SettingsNamespace, { busyEnter: next });
       return true;
     } catch (err) {
-      console.error(`[dsh-wechat] save busyEnter failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] save busyEnter failed: ${String(err)}`);
       return false;
     }
   }
@@ -1595,7 +1595,7 @@ export class DshOps {
         const value = await catalog.list({ sessionId }, options.signal ?? new AbortController().signal);
         if (Array.isArray(value?.skills)) return value.skills;
       } catch (err) {
-        console.warn(`[dsh-wechat] sessionSkillCatalog.list failed: ${String(err)}`);
+        console.warn(`[dsh-dingtalk] sessionSkillCatalog.list failed: ${String(err)}`);
       }
     }
     const registry = this.skills();
@@ -1607,7 +1607,7 @@ export class DshOps {
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (err) {
-      console.warn(`[dsh-wechat] skills.list failed: ${String(err)}`);
+      console.warn(`[dsh-dingtalk] skills.list failed: ${String(err)}`);
       return [];
     }
   }

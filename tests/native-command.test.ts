@@ -17,6 +17,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -24,16 +25,23 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 function makeMockAgent(id: string) {
   const received: Array<{ content: unknown; source: unknown }> = [];
@@ -120,33 +128,23 @@ function makeBridge(opts: {
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   // Merge window off (0ms): an unregistered `/foo bar` must reach the agent on
   // the message that carried it (the merge window has its own suite).
   cfg.mergeSilenceMs = 0;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   // Skip the monitor / login flow: we only test handleMessage.
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   if (opts.commands) {
     bridge.attachCommands(opts.commands as never);
   }
   return bridge;
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
 describe("Native command dispatch via ctx.commands", () => {
@@ -164,11 +162,11 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/plan off"),
+      dingtalkTextMessage("/plan off"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toBe("Plan mode off.");
     // The agent must NOT see the command text — native handlers stay on
     // the UI plane, never entering the model prompt.
@@ -191,11 +189,11 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/goal 写一个"),
+      dingtalkTextMessage("/goal 写一个"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toBe("⚠️ 命令出错：No goal is currently set.");
     expect(mock.received.length).toBe(0);
   });
@@ -212,12 +210,12 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/steps 极简"),
+      dingtalkTextMessage("/steps 极简"),
     );
 
     expect(mock.received.length).toBe(0);
     expect((bridge as unknown as { config: { workSteps: string } }).config.workSteps).toBe("minimal");
-    const texts = sendTextMessage.mock.calls.map((c) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c) => c[0] as string);
     expect(texts.some((t) => t.includes("极简"))).toBe(true);
   });
 
@@ -227,7 +225,7 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/foo bar"),
+      dingtalkTextMessage("/foo bar"),
     );
 
     // Not registered, no local whitelist match: forwarded as user text.
@@ -242,7 +240,7 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock }); // commands omitted
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/plan off"),
+      dingtalkTextMessage("/plan off"),
     );
 
     // Without ctx.commands, /plan off falls through to forwarding
@@ -256,7 +254,7 @@ describe("Native command dispatch via ctx.commands", () => {
     const content = (mock.received[0] as { content: Array<{ type: string; text?: string }> }).content;
     expect(content[0]!.text).toBe("/plan off");
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, hintText] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [hintText] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(hintText).toContain("未知命令 /plan");
   });
 
@@ -278,12 +276,12 @@ describe("Native command dispatch via ctx.commands", () => {
     anyBridge.state.ensureUser("u1", "C:\\work");
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/steps 极简"),
+      dingtalkTextMessage("/steps 极简"),
     );
 
     expect(anyBridge.config.workSteps).toBe("minimal");
     expect(mock.received.length).toBe(0);
-    const texts = sendTextMessage.mock.calls.map((c) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c) => c[0] as string);
     expect(texts.some((t) => t.includes("SHADOWED"))).toBe(false);
     expect(texts.some((t) => t.includes("极简"))).toBe(true);
   });
@@ -309,13 +307,13 @@ describe("Native command dispatch via ctx.commands", () => {
     ]);
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/plan off"),
+      dingtalkTextMessage("/plan off"),
     );
 
     // The native handler ran and replied; the card was NOT consumed as
     // an answer (it stays for someone else / next decision).
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toBe("Plan mode off.");
     expect(mock.received.length).toBe(0);
     expect(anyBridge.pendingApprovals.get("u1")?.length).toBe(1);
@@ -342,7 +340,7 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/goal 写一个 demo 包含中文"),
+      dingtalkTextMessage("/goal 写一个 demo 包含中文"),
     );
 
     expect(capturedLines).toEqual(["/goal 写一个 demo 包含中文"]);
@@ -359,11 +357,11 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/plan off"),
+      dingtalkTextMessage("/plan off"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("⚠️ 命令执行异常");
     expect(text).toContain("boom handler crashed");
     // We must NOT fall through and forward the malformed command as a
@@ -393,7 +391,7 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/plan off"),
+      dingtalkTextMessage("/plan off"),
     );
 
     expect(calls).toHaveLength(1);
@@ -405,7 +403,7 @@ describe("Native command dispatch via ctx.commands", () => {
     const mock = makeMockAgent("wx-s1");
     const commands = makeMockCommands({
       // Even if the registry happened to have these names registered
-      // (a hypothetical third-party plugin), dsh-wechat keeps them on
+      // (a hypothetical third-party plugin), dsh-dingtalk keeps them on
       // the local card-management path.
       registry: new Map([
         ["rp", { description: "reject permissions", reply: { kind: "success", text: "rejected all" } }],
@@ -415,16 +413,16 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/rp"),
+      dingtalkTextMessage("/rp"),
     );
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/rq"),
+      dingtalkTextMessage("/rq"),
     );
 
     // Native handler must NOT have been called for either; both stay
     // on the local card-close path. With no pending cards, /rq replies
     // "当前会话没有待处理卡片" and leftover /rp is treated the same.
-    const allReplies = sendTextMessage.mock.calls.map((c) => c[1] as string);
+    const allReplies = sendTextMessage.mock.calls.map((c) => c[0] as string);
     expect(allReplies.some((t) => t.includes("rejected all"))).toBe(false);
     expect(mock.received.length).toBe(0);
   });
@@ -443,11 +441,11 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/plan"),
+      dingtalkTextMessage("/plan"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toBe("✅ plan");
     expect(mock.received.length).toBe(0);
   });
@@ -474,11 +472,11 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/plan"),
+      dingtalkTextMessage("/plan"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toBe("⚠️ 命令出错：Plan mode entry cancelled.");
     // Make sure the description did NOT leak into the reply.
     expect(text).not.toContain("Enter or leave plan mode");
@@ -504,11 +502,11 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/compact"),
+      dingtalkTextMessage("/compact"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toBe("Compacted 12 history items (~3400 tokens).");
     expect(mock.received.length).toBe(0);
   });
@@ -532,11 +530,11 @@ describe("Native command dispatch via ctx.commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/compact extra"),
+      dingtalkTextMessage("/compact extra"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toBe("⚠️ 命令出错：Usage: /compact (no arguments)");
   });
 });
@@ -561,11 +559,11 @@ describe("/help discovery of native commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/help"),
+      dingtalkTextMessage("/help"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("── DSH 原生命令（当前 profile 已注册）──");
     expect(text).toContain("/plan  [off|message] — Enter or leave plan mode");
     expect(text).toContain("/goal  [<objective>|clear|edit|pause|resume] — set or view the goal for a long-running task");
@@ -591,10 +589,10 @@ describe("/help discovery of native commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/help"),
+      dingtalkTextMessage("/help"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     const statusLocalMatches = text.match(/^\/status\s/gm);
     expect(statusLocalMatches?.length).toBe(1);
     const nativeSection = text.split("── DSH 原生命令")[1] ?? "";
@@ -617,10 +615,10 @@ describe("/help discovery of native commands", () => {
     const bridge = makeBridge({ agent: mock, commands });
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/help"),
+      dingtalkTextMessage("/help"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     // One row total, in the native section.
     const compactMatches = text.match(/• \/compact/g);
     expect(compactMatches?.length).toBe(1);
@@ -633,10 +631,10 @@ describe("/help discovery of native commands", () => {
     const bridge = makeBridge({ agent: mock }); // no commands
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/help"),
+      dingtalkTextMessage("/help"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     // The native section is suppressed when the registry isn't composed.
     expect(text).not.toContain("DSH 原生命令（当前 profile 已注册）");
     expect(text).toContain("/status");

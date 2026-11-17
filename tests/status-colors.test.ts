@@ -19,6 +19,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -29,16 +30,23 @@ const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 /** Last argument `permissionPresets.current()` received (host contract: the Session). */
 let permissionCurrentArg: unknown;
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 interface AgentOpts {
   agentStatus?: "idle" | "running" | "none";
@@ -105,11 +113,12 @@ function makeBridge(opts: BridgeOpts = {}) {
     get: (name: string) => services[name],
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   cfg.crossSessionNotify = opts.crossNotify ?? false;
   cfg.workSteps = opts.workSteps ?? "standard";
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   const stateApi = bridge as unknown as {
     state: {
       ensureUser(u: string, c: string): unknown;
@@ -121,39 +130,46 @@ function makeBridge(opts: BridgeOpts = {}) {
     sessionId: "wx-1",
     silent: opts.workSteps === "concise",
   });
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://x",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
 
   return bridge;
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
-async function runStatus(bridge: WeChatDSHBridge): Promise<string> {
+async function runStatus(bridge: DingTalkDSHBridge): Promise<string> {
   sendTextMessage.mockClear();
   await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-    wechatTextMessage("/status"),
+    dingtalkTextMessage("/status"),
   );
-  const call = sendTextMessage.mock.calls[0] as [string, string] | undefined;
+  const call = sendTextMessage.mock.calls[0] as [string, unknown] | undefined;
   if (!call) throw new Error("sendTextMessage was not called");
-  return call[1];
+  return call[0] as string;
 }
 
 describe("/status — emoji color markers", () => {
   beforeEach(() => {
     sendTextMessage.mockClear();
+  });
+
+  it("钉钉连接 row reports the connection state", async () => {
+    const bridge = makeBridge({});
+    const label = () => String(
+      (bridge as unknown as { connectionStatusLabel(): string }).connectionStatusLabel(),
+    );
+    // Sits right after the Agent row (asserted through the label: a rejected
+    // credential cannot deliver /status at all).
+    expect(label()).toContain("空闲");
+    expect(label()).toContain("⚪");
+
+    (bridge as unknown as { markCredentialsRejected(reason: string): void }).markCredentialsRejected("401");
+    expect(label()).toContain("凭据被拒绝");
+
+    (bridge as unknown as { credentials: unknown; credentialsRejected: boolean }).credentials = null;
+    (bridge as unknown as { credentialsRejected: boolean }).credentialsRejected = false;
+    expect(label()).toContain("未配置凭据");
   });
 
   it("工作步骤 简洁 (muted) is warning red", async () => {
@@ -187,14 +203,14 @@ describe("/status — emoji color markers", () => {
     expect(text).toContain("• 跨会话任务完成提醒: ⚪ off");
   });
 
-  it("微信提示词 on is good green, off is neutral", async () => {
+  it("钉钉提示词 on is good green, off is neutral", async () => {
     const off = await runStatus(makeBridge());
-    expect(off).toContain("• 微信提示词: ⚪ off");
+    expect(off).toContain("• 钉钉提示词: ⚪ off");
 
     const bridge = makeBridge();
     (bridge as unknown as { config: { surfacePromptEnabled: boolean } }).config.surfacePromptEnabled = true;
     const on = await runStatus(bridge);
-    expect(on).toContain("• 微信提示词: 🟢 on");
+    expect(on).toContain("• 钉钉提示词: 🟢 on");
   });
 
   it("Agent running is green, idle is neutral, missing is red", async () => {

@@ -1,13 +1,13 @@
 /**
  * The command-help catalog — the SINGLE source of every user-facing help
- * string, shared by the DSH WebUI settings panel and WeChat `/help`.
+ * string, shared by the DSH WebUI settings panel and DingTalk `/help`.
  *
  * Two consumers, one source:
  *
  *   - The settings page (「指令帮助」) reads it as JSON from
- *     `/wechat/api/help` (`catalog`) and renders 6 groups, 21 commands and
+ *     `/dingtalk/api/help` (`catalog`) and renders 6 groups, 21 commands and
  *     every example, with a `?` on each row.
- *   - WeChat's `/help` renders the SAME data as Markdown: a one-line-per-command
+ *   - DingTalk's `/help` renders the SAME data as Markdown: a one-line-per-command
  *     listing (`formatHelp()`), plus `/help <命令>` for one command's full
  *     example list (`helpTopicBlock()`), both in `bridge/slash.ts`.
  *
@@ -69,14 +69,14 @@ export interface HelpCommandEntry {
    * `md`, `h`, `?`). A second full word (`permission`, `busy`, `watch`,
    * `notice`, `wxprompt`) is deliberately NOT listed: the parser still accepts
    * it, but showing `/notify (watch, notice)` reads as three commands in a row
-   * and made the WeChat `/help` listing unreadable.
+   * and made the DingTalk `/help` listing unreadable.
    */
   aliases: string[];
   /**
    * One short, neutral sentence: what the command does.
    *
    * Written in a technical register, not conversational prose — the SAME
-   * string is rendered in the settings panel AND in WeChat's `/help` table, so
+   * string is rendered in the settings panel AND in DingTalk's `/help` table, so
    * "别憋了，现在就把暂存的结论发给我" would read as chatty noise in a
    * monospace listing. Aim for "立即发送暂存的结论": short, plain, no slang.
    */
@@ -119,7 +119,7 @@ const GROUPS: HelpGroup[] = [
   {
     id: "pacing",
     title: "输出节奏",
-    blurb: "控制推送到微信的内容与时机。",
+    blurb: "控制推送到钉钉的内容与时机。",
   },
   {
     id: "reference",
@@ -137,7 +137,7 @@ const INTRO =
   "以 / 开头的消息是指令。每条命令都可以展开查看示例，点击示例即可复制发送。";
 
 const FOOTER =
-  "DSH 原生命令（如 /plan、/goal、/compact）同样可在微信使用；发送 /help 可查看当前已注册的命令。";
+  "DSH 原生命令（如 /plan、/goal、/compact）同样可在钉钉使用；发送 /help 可查看当前已注册的命令。";
 
 const COMMANDS: HelpCommandEntry[] = [
   // ── 常用 ────────────────────────────────────────────────────────────────
@@ -185,12 +185,12 @@ const COMMANDS: HelpCommandEntry[] = [
     id: "next",
     command: "/next",
     aliases: [],
-    summary: "继续发送被限流的消息",
+    summary: "继续发送暂存的消息",
     usage: "/next",
     subcommands: [],
     group: "basics",
     examples: [
-      { line: "/next", note: "发送被微信挡下的消息" },
+      { line: "/next", note: "发送被挡下或限流的消息" },
     ],
   },
 
@@ -407,7 +407,7 @@ const COMMANDS: HelpCommandEntry[] = [
     subcommands: ["on", "off", "status", "tasks"],
     group: "pacing",
     examples: [
-      { line: "/notify on", note: "开启：跨会话卡片推微信" },
+      { line: "/notify on", note: "开启：跨会话卡片推钉钉" },
       { line: "/notify off", note: "关闭" },
       { line: "/notify tasks on", note: "任务完成或报错也提醒" },
       { line: "/notify tasks off", note: "仅关任务提醒" },
@@ -419,7 +419,7 @@ const COMMANDS: HelpCommandEntry[] = [
     id: "surface",
     command: "/surface",
     aliases: [],
-    summary: "微信渠道提示词开关",
+    summary: "钉钉渠道提示词开关",
     usage: "/surface on|off|status",
     subcommands: ["on", "off", "status"],
     group: "pacing",
@@ -527,7 +527,7 @@ const COMMANDS: HelpCommandEntry[] = [
  * The catalog, as a JSON-safe snapshot.
  *
  * Returned as fresh objects so a consumer (or a test) mutating its copy can
- * never change what the next request serves — the browser half and the WeChat
+ * never change what the next request serves — the browser half and the DingTalk
  * `/help` text are two views of the same install.
  */
 export function helpCatalog(): HelpCatalog {
@@ -548,7 +548,7 @@ export function helpCatalog(): HelpCatalog {
  * The shortest spelling of a command: the command name itself or its shortest
  * alias, with the leading slash. `/session` → `/s`, `/perm` → `/perm`.
  *
- * WeChat's `/help` uses this for BOTH the command head and every subcommand it
+ * DingTalk's `/help` uses this for BOTH the command head and every subcommand it
  * lists (`/s list`, `/md at`), so a reader never sees a long spelling where a
  * short one exists.
  */
@@ -561,7 +561,7 @@ export function shortestSpelling(entry: HelpCommandEntry): string {
 /**
  * Find a catalog entry by any spelling it accepts, case-insensitively.
  *
- * Used by WeChat's `/help <topic>`: the user may type `/help session`,
+ * Used by DingTalk's `/help <topic>`: the user may type `/help session`,
  * `/help s`, or `/help SESSION`. Returns `undefined` for an unknown topic so
  * the caller can fall back to the listing instead of inventing an answer.
  */

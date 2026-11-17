@@ -11,7 +11,7 @@
  *      `engines.dsh` (top-level wins over `dsh.engines.dsh`) and evaluates it
  *      with `{ includePrerelease: true }`.
  *   2. `peerDependencies["@deepseek-ai/dsh"]` is ENFORCED. A mismatch makes the
- *      host SKIP the whole `dsh-wechat` bundle layer (profile.ts catches the
+ *      host SKIP the whole `dsh-dingtalk` bundle layer (profile.ts catches the
  *      throw into `skippedBundles`), so the bridge silently disappears.
  *
  * The declaration drifted wrong three times before:

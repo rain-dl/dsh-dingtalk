@@ -1,29 +1,44 @@
-# dsh-wechat
+# dsh-dingtalk
 
-[![npm](https://img.shields.io/npm/v/dsh-wechat?style=flat-square&logo=npm)](https://www.npmjs.com/package/dsh-wechat)
-[![npm downloads](https://img.shields.io/npm/dm/dsh-wechat?style=flat-square&logo=npm)](https://www.npmjs.com/package/dsh-wechat)
-[![License](https://img.shields.io/github/license/pan17/dsh-wechat?style=flat-square)](https://github.com/pan17/dsh-wechat)
+把钉钉变成 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) 的第二客户端：在钉钉里和你的 agent 聊天，文字、图片、文件和语音双向传输，用 slash 命令管理会话、工作区、模型、权限等等。
 
-把微信变成 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) 的第二客户端：在微信里和你的 agent 聊天，文字、图片、文件和语音双向传输，用 slash 命令管理会话、工作区、模型、权限等等。
 
-<img src="./resources/send.jpg" alt="发送" width="32%" /> <img src="./resources/receive.jpg" alt="接收" width="32%" /> <img src="./resources/settings.png" alt="设置页" width="32%" />
+## 它是怎么连上的
+
+用钉钉官方推荐的 **Stream 模式长连接**，不占端口、不要域名：
+
+- **收消息**：插件保持一条到钉钉的长连接，钉钉通过 Stream 回调把机器人消息推过来（`/v1.0/im/bot/messages/get`）。
+- **发消息**：优先用这次会话的 webhook 直接回；webhook 过期后改走机器人接口（`/v1.0/robot/oToMessages/batchSend`）。
+- **回答怎么显示**：用 **AI 卡片**流式呈现，边想边更新；卡片创建失败会自动回退成普通文本消息，不会没反应。
+- **文件与图片**：走钉钉媒体上传 + 文件/图片消息，附件先落到本机再交给 agent。
 
 ## 安装
 
 要求 DSH `>=0.2.1-0 <0.3.0-0`。
 
-**方式一：设置页**（推荐）— 打开 **设置 → 插件 → 添加插件**，填 `dsh-wechat`，点安装，然后重启 DSH。国内网络慢时把安装源切到**中国大陆镜像源**。
+**方式一：设置页**（推荐）— 打开 **设置 → 插件 → 添加插件**，填 `dsh-dingtalk`，点安装，然后重启 DSH。国内网络慢时把安装源切到**中国大陆镜像源**。
 
 **方式二：命令行**（桌面版）
 
 ```bash
-dsh plugin --profile desktop add dsh-wechat
+dsh plugin --profile desktop add dsh-dingtalk
 dsh plugin --profile desktop list --depth 0    # 查看已装版本
 ```
 
-安装后打开 **设置 → WeChat** 扫码登录。
+## 准备一个钉钉机器人
 
-## 微信命令
+在[钉钉开放平台](https://open-dev.dingtalk.com/)建一个**企业内部应用**机器人：
+
+1. 创建企业内部应用；
+2. 给应用添加**机器人**，消息接收模式选 **Stream 模式**；
+3. 记下应用凭证 **AppKey**（即 Client ID）、**AppSecret**，以及机器人 **RobotCode**；
+4. 回到 DSH，打开 **设置 → 钉钉**，把这三项填进去保存。
+
+**不需要公网回调地址，也不需要扫码。** 保存后立刻建立长连接，这时在钉钉里给这个机器人发一条消息，它就绑定了你（第一个发消息的人成为唯一对端，可用 `allowedUsers` 白名单限制）。
+
+不想在设置页填也可以用环境变量：`DINGTALK_CLIENT_ID` / `DINGTALK_CLIENT_SECRET` / `DINGTALK_ROBOT_CODE`，卡片模板用 `DINGTALK_CARD_TEMPLATE_ID`。凭据保存在 `~/.dsh-dingtalk/credentials.json`（`0600`），不写进 `config.json`。
+
+## 钉钉命令
 
 | 命令 | 说明 |
 |---|---|
@@ -46,21 +61,23 @@ dsh plugin --profile desktop list --depth 0    # 查看已装版本
 | `/history` | 按轮次回看：默认最近 5 轮，末轮全文；`list all\|数量` 换窗口，`show <编号>` 看全文 |
 | `/skill` | 查看当前会话的技能；`/skill 2` 或 `/skill office` 看详细说明 |
 | `/flush`（`/f`） | 立即取回极简模式暂存的结论 |
-| `/surface`（`/wxprompt`） | 微信渠道提示词注入开关 |
+| `/surface`（`/wxprompt`） | 钉钉渠道提示词注入开关 |
 | `/raw` | `on` / `off` / `once` / `status` — 强制透传，命令和文本原样转给 agent，不拦截 |
 | `/stop` | 中断当前任务 |
-| `/next` | 继续发送被微信限流缓存的消息 |
+| `/next` | 继续发送被钉钉限流或发送失败而暂存的消息 |
 | `/rq` | 关闭当前会话的待处理卡 |
 
-其它 `/xxx` 作为文本转发给 agent。DSH 原生 slash 命令（`/plan`、`/goal`、`/compact` 等）由 bridge 直接交给原生 handler，微信端无需改动即可识别。
+其它 `/xxx` 作为文本转发给 agent。DSH 原生 slash 命令（`/plan`、`/goal`、`/compact` 等）由 bridge 直接交给原生 handler，钉钉端无需改动即可识别。另外注册了 `send_dingtalk` 工具，agent 可以主动给你发消息或发文件。
 
 ## 已知限制
 
-下面三条都是微信 iLink 通道本身的限制，插件改不了；设置页底部的「已知限制」里也是这三条。
+下面几条是钉钉通道本身的特性，插件改不了；设置页底部的「已知限制」里也是这几条。
 
-1. **一个窗口最多连发 10 条**：bot 连续向同一个人发 10 条后，要等你在微信里先发一条才会解锁。超出的部分不会丢，会进 `/next` 缓存队列，发 `/next`（或随便发条消息）就能接着推。
-2. **24 小时互动窗口**：你最后一次在微信发消息后的 24 小时内，bot 才能主动给你发消息；超过 24 小时没互动，得先在微信里发一条，回复才会继续送到。
-3. **发不出原生语音气泡**：bot 发的语音条会被微信客户端整条丢弃——服务端返回成功、审计也记成已发送，手机端却什么都没有（连占位都没有），所以目前音频都当作普通文件发送。另外入站语音不受影响，会被微信自动转成文字，DSH 无需配置语音转文本。
+1. **需要出网**：Stream 长连接要能访问 `api.dingtalk.com` 与 `oapi.dingtalk.com`，网络不通时会一直自动重试。
+2. **只回应发起会话的人**：插件是单聊单用户绑定——第一个发消息的 staffId 成为唯一对端，其他人发消息会被忽略（可用 `allowedUsers` 明确白名单）。
+3. **AI 卡片依赖钉钉模板**：默认用内置模板 ID，想换样式可在钉钉开发者后台自建卡片模板并把模板 ID 填进设置；卡片创建失败时会自动回退成普通文本消息。
+4. **附件大小受钉钉限制**：文件和图片走钉钉上传接口，超出限制的会被拒绝。
+5. **入站语音是文字**：钉钉默认把语音转写成文字再发过来，所以语音按文字处理，DSH 无需配置语音转文本。
 
 ## 开发
 
@@ -74,8 +91,8 @@ npm test         # vitest
 
 ## 许可
 
-MIT。`src/weixin/`、`src/adapter/` 移植自 [wechat-opencode](https://github.com/pan17/wechat-opencode)（MIT，原始来源 `@tencent-weixin/openclaw-weixin`），文件头保留出处注释。
+MIT。本项目由 [dsh-wechat](https://github.com/pan17/dsh-wechat) 改写而来（MIT）：IM 连接层已整体替换为钉钉（Stream 模式 + OpenAPI + AI 卡片），`src/weixin/` 已删除，新增 `src/dingtalk/`；`src/adapter/` 等层的设计源自 [wechat-opencode](https://github.com/pan17/wechat-opencode)（MIT）。
 
 ## 免责声明
 
-本项目与 DeepSeek Harness、腾讯微信官方**互不隶属**，非官方项目，纯属个人学习用途。使用本项目即表示你自行承担由此产生的一切后果。
+本项目与 DeepSeek Harness、钉钉官方**互不隶属**，非官方项目，纯属个人学习用途。使用本项目即表示你自行承担由此产生的一切后果。

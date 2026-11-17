@@ -15,6 +15,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -48,16 +49,23 @@ async function zstdCompressBuffer(buf: Buffer): Promise<Buffer> {
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 // ─── helpers: build a real session.jsonl.zstd under a temp $DSH_HOME ───
 
@@ -165,26 +173,16 @@ function makeBridge(opts: {
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   return bridge;
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
 describe("preset display — session list uses live preset (event-aware)", () => {
@@ -250,9 +248,9 @@ describe("preset display — session list uses live preset (event-aware)", () =>
       state.update("u1", { sessionId: "s-b" });
     }
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/s list"),
+      dingtalkTextMessage("/s list"),
     );
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("Preset:创造模式");
     // Other sessions, with no switch event, fall back to header value.
     expect(text).toContain("Preset:标准模式");
@@ -299,11 +297,11 @@ describe("preset display — session list uses live preset (event-aware)", () =>
       state.ensureUser("u1", cwd);
     }
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/s list"),
+      dingtalkTextMessage("/s list"),
     );
     expect(listEvents).not.toHaveBeenCalled();
     expect(readTitle).not.toHaveBeenCalled();
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("列表会话");
     expect(text).toContain("Preset:标准模式");
   });
@@ -335,7 +333,7 @@ describe("preset display — session list uses live preset (event-aware)", () =>
       state.ensureUser("u1", cwd);
     }
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/s list"),
+      dingtalkTextMessage("/s list"),
     );
     // One roster read for the list itself — not one extra per displayed row.
     expect(listSessions).toHaveBeenCalledTimes(1);
@@ -366,9 +364,9 @@ describe("preset display — session list uses live preset (event-aware)", () =>
       state.ensureUser("u1", cwd);
     }
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     // No sessionId binding → default row is the deployment default;
     // the session row says unbound rather than inventing a live value.
     expect(text).toMatch(/• 新会话默认 Preset:\s*标准模式/);
@@ -409,9 +407,9 @@ describe("preset display — session list uses live preset (event-aware)", () =>
       state.update("u1", { sessionId: "s-live" });
     }
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(readTitle).not.toHaveBeenCalled();
     expect(text).toContain("状态会话");
     expect(text).toMatch(/• 新会话默认 Preset:\s*标准模式/);
@@ -458,9 +456,9 @@ describe("preset display — session list uses live preset (event-aware)", () =>
       state.update("u1", { sessionId: "s-flips" });
     }
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toMatch(/• 新会话默认 Preset:\s*标准模式/);
     expect(text).toMatch(/• 当前会话 Preset:\s*极简模式/);
     expect(text).not.toMatch(/• 当前会话 Preset:\s*创造模式/);
@@ -496,9 +494,9 @@ describe("preset display — session list uses live preset (event-aware)", () =>
       state.update("u1", { sessionId: "s-live" });
     }
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/preset status"),
+      dingtalkTextMessage("/preset status"),
     );
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     // Two facts, two rows: `switch` is session-scoped and `default` is the
     // new-session default, so status must not merge them into one line.
     expect(text).toMatch(/新会话默认 Preset:\s*标准模式/);

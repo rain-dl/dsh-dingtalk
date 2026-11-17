@@ -2,12 +2,13 @@
  * Security hardening wave — S1…S4.
  *
  * Every case drives a real public entry (`handleMessage` for the WeChat-side
- * commands, `handleSendWeChat` for the tool, the bridge constructor for the
+ * commands, `handleSendDingTalk` for the tool, the bridge constructor for the
  * upgrade migration) and asserts the OUTCOME a user could observe, not that a
  * private helper was called.
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -15,18 +16,25 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { ConfigStore } from "../src/config-store.js";
 import { defaultConfig } from "../src/config.js";
 import { StateStore } from "../src/state.js";
-import { MessageType } from "../src/weixin/types.js";
 import { AuditLog } from "../src/utils/audit.js";
 import { maskUserId } from "../src/utils/redact.js";
 
@@ -40,17 +48,12 @@ function tmpDir(prefix: string): string {
 }
 
 function textMessage(text: string, from = "u1") {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: from,
-    context_token: "tok",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text, { senderId: from });
 }
 
 const asInbound = (bridge: unknown) => bridge as { handleMessage(m: unknown): Promise<void> };
-const lastReply = () => String(sendTextMessage.mock.calls.at(-1)?.[1] ?? "");
-const replies = () => sendTextMessage.mock.calls.map((c) => String(c[1]));
+const lastReply = () => String(sendTextMessage.mock.calls.at(-1)?.[0] ?? "");
+const replies = () => sendTextMessage.mock.calls.map((c) => String(c[0]));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -100,11 +103,11 @@ function makePermBridge(patch: Record<string, unknown> = {}) {
     settings: { update: settingsUpdate, describe: () => [] },
     agents: { get: (id: string) => (id === "wx-s1" ? agent : undefined), create: async () => ({ agent }), resume: async () => ({ agent }), list: () => [agent] },
   };
-  const bridge = new WeChatDSHBridge(
+  const bridge = new DingTalkDSHBridge(
     { get: (name: string) => services[name], on: () => () => {} },
-    { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 0, ...patch },
+    { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 0, ...patch },
   );
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "bot", savedAt: "" };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   (bridge as any).state.ensureUser("u1", dir);
   (bridge as any).state.update("u1", { sessionId: "wx-s1" });
   live.push(bridge);
@@ -159,7 +162,7 @@ describe("S1 — /perm default cannot raise the global default from a chat messa
   });
 });
 
-// ─── S2: send_wechat is not an arbitrary-file-read primitive ───
+// ─── S2: send_dingtalk is not an arbitrary-file-read primitive ───
 
 function makeSendBridge(patch: Record<string, unknown> = {}, workspaces: Array<{ path: string }> = []) {
   const dir = tmpDir("dsh-wx-sendbound-");
@@ -173,16 +176,16 @@ function makeSendBridge(patch: Record<string, unknown> = {}, workspaces: Array<{
       resolveByPath: async () => undefined,
     };
   }
-  const bridge = new WeChatDSHBridge(
+  const bridge = new DingTalkDSHBridge(
     { get: (name: string) => services[name], on: () => () => {} },
-    { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 0, ...patch },
+    { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 0, ...patch },
   );
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "bot", savedAt: "" };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   live.push(bridge);
   return { bridge, dir };
 }
 
-describe("S2 — send_wechat file bound", () => {
+describe("S2 — send_dingtalk file bound", () => {
   it("refuses a path outside the sending session's workspace", async () => {
     const { bridge, dir } = makeSendBridge();
     (bridge as any).state.ensureUser("u1", dir);
@@ -190,7 +193,7 @@ describe("S2 — send_wechat file bound", () => {
     const outside = path.join(tmpDir("dsh-wx-outside-"), "secret.txt");
     fs.writeFileSync(outside, "top secret");
 
-    const result = await bridge.handleSendWeChat("wx-s1", { file_path: outside });
+    const result = await bridge.handleSendDingTalk("wx-s1", { file_path: outside });
     expect(result.ok).toBe(false);
     expect(result.message).toContain("refused");
     expect(result.message).toContain("allowAnyFilePath");
@@ -204,7 +207,7 @@ describe("S2 — send_wechat file bound", () => {
     const inside = path.join(dir, "report.txt");
     fs.writeFileSync(inside, "ok");
 
-    const result = await bridge.handleSendWeChat("wx-s1", { file_path: inside });
+    const result = await bridge.handleSendDingTalk("wx-s1", { file_path: inside });
     expect(result.ok).toBe(true);
     expect(sendMediaMessage).toHaveBeenCalledTimes(1);
   });
@@ -217,7 +220,7 @@ describe("S2 — send_wechat file bound", () => {
     const inside = path.join(workspace, "artifact.bin");
     fs.writeFileSync(inside, "bytes");
 
-    const result = await bridge.handleSendWeChat("wx-s1", { file_path: inside });
+    const result = await bridge.handleSendDingTalk("wx-s1", { file_path: inside });
     expect(result.ok).toBe(true);
   });
 
@@ -228,7 +231,7 @@ describe("S2 — send_wechat file bound", () => {
     const sneaky = path.join(dir, "..", "escape.txt");
     fs.writeFileSync(path.resolve(sneaky), "nope");
 
-    const result = await bridge.handleSendWeChat("wx-s1", { file_path: sneaky });
+    const result = await bridge.handleSendDingTalk("wx-s1", { file_path: sneaky });
     expect(result.ok).toBe(false);
     expect(result.message).toContain("refused");
   });
@@ -245,7 +248,7 @@ describe("S2 — send_wechat file bound", () => {
     const file = path.join(bound, "private.txt");
     fs.writeFileSync(file, "private");
 
-    const result = await bridge.handleSendWeChat("gui-session-xyz", { file_path: file });
+    const result = await bridge.handleSendDingTalk("gui-session-xyz", { file_path: file });
     expect(result.ok).toBe(false);
     expect(result.message).toContain("refused");
   });
@@ -257,7 +260,7 @@ describe("S2 — send_wechat file bound", () => {
     const big = path.join(dir, "big.bin");
     fs.writeFileSync(big, "0123456789");
 
-    const result = await bridge.handleSendWeChat("wx-s1", { file_path: big });
+    const result = await bridge.handleSendDingTalk("wx-s1", { file_path: big });
     expect(result.ok).toBe(false);
     expect(result.message).toContain("too large");
     expect(sendMediaMessage).not.toHaveBeenCalled();
@@ -270,7 +273,7 @@ describe("S2 — send_wechat file bound", () => {
     const outside = path.join(tmpDir("dsh-wx-anyfile-"), "any.txt");
     fs.writeFileSync(outside, "ok");
 
-    const result = await bridge.handleSendWeChat("wx-s1", { file_path: outside });
+    const result = await bridge.handleSendDingTalk("wx-s1", { file_path: outside });
     expect(result.ok).toBe(true);
   });
 
@@ -279,7 +282,7 @@ describe("S2 — send_wechat file bound", () => {
     (bridge as any).state.ensureUser("u1", dir);
     (bridge as any).state.update("u1", { sessionId: "wx-s1" });
 
-    const result = await bridge.handleSendWeChat("wx-s1", { file_path: path.join(dir, "nope.txt") });
+    const result = await bridge.handleSendDingTalk("wx-s1", { file_path: path.join(dir, "nope.txt") });
     expect(result.ok).toBe(false);
     expect(result.message).toContain("file not found");
   });
@@ -300,13 +303,13 @@ function makeSeedBridge(opts: { users?: Array<{ id: string; sessionId: string }>
     fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(opts.stored, null, 2), "utf-8");
   }
   const store = new ConfigStore(dir);
-  const bridge = new WeChatDSHBridge(
+  const bridge = new DingTalkDSHBridge(
     { get: () => undefined, on: () => () => {} },
-    { ...store.resolve({ ...defaultConfig(), storageDir: dir }), storageDir: dir, mergeSilenceMs: 0 },
+    { ...store.resolve({ ...defaultConfig(), cardStreaming: false, storageDir: dir }), storageDir: dir, mergeSilenceMs: 0 },
     undefined,
     store,
   );
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "bot", savedAt: "" };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   live.push(bridge);
   return { bridge, store, dir };
 }
@@ -386,14 +389,14 @@ describe("S4 — private modes for the plugin's own files", () => {
     if (posix) expect(fs.statSync(path.join(dir, "config.json")).mode & 0o777).toBe(0o600);
   });
 
-  it("writes auth/token.json 0600 inside a 0700 auth dir", async () => {
-    const { saveToken } = await import("../src/weixin/auth.js");
+  it("writes credentials.json 0600 inside a 0700 storage dir", async () => {
+    const { saveCredentials } = await import("../src/dingtalk/credentials.js");
     const dir = tmpDir("dsh-wx-modes-");
-    saveToken(dir, { token: "t", baseUrl: "https://gw", accountId: "a", userId: "u", savedAt: "" });
-    expect(fs.existsSync(path.join(dir, "auth", "token.json"))).toBe(true);
+    saveCredentials(dir, { clientId: "ding-client", clientSecret: "ding-secret" });
+    expect(fs.existsSync(path.join(dir, "credentials.json"))).toBe(true);
     if (posix) {
-      expect(fs.statSync(path.join(dir, "auth", "token.json")).mode & 0o777).toBe(0o600);
-      expect(fs.statSync(path.join(dir, "auth")).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(path.join(dir, "credentials.json")).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
     }
   });
 });
@@ -401,11 +404,11 @@ describe("S4 — private modes for the plugin's own files", () => {
 describe("S4 — the inbound log line carries no raw id and no raw body", () => {
   it("masks the sender and runs the preview through maskSecrets", async () => {
     const dir = tmpDir("dsh-wx-log-");
-    const bridge = new WeChatDSHBridge(
+    const bridge = new DingTalkDSHBridge(
       { get: () => undefined, on: () => () => {} },
-      { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 0 },
+      { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 0 },
     );
-    (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "bot", savedAt: "" };
+    (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     live.push(bridge);
 
     const logs: string[] = [];
@@ -431,17 +434,17 @@ describe("S4 — append-only audit sink", () => {
     return fs.readFileSync(file, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
   }
 
-  it("records inbound, command, decision, send_wechat file and outbound events", async () => {
+  it("records inbound, command, decision, send_dingtalk file and outbound events", async () => {
     const dir = tmpDir("dsh-wx-audit-");
     const agent = { id: "wx-s1", status: "idle", options: {}, followup: () => {}, steer: () => {}, cancel: () => {}, whenIdle: async () => {} };
     const services: Record<string, unknown> = {
       agents: { get: (id: string) => (id === "wx-s1" ? agent : undefined), create: async () => ({ agent }), resume: async () => ({ agent }), list: () => [agent] },
     };
-    const bridge = new WeChatDSHBridge(
+    const bridge = new DingTalkDSHBridge(
       { get: (name: string) => services[name], on: () => () => {} },
-      { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 0 },
+      { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 0 },
     );
-    (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "bot", savedAt: "" };
+    (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     (bridge as any).state.ensureUser("u1", dir);
     (bridge as any).state.update("u1", { sessionId: "wx-s1" });
     live.push(bridge);
@@ -458,17 +461,17 @@ describe("S4 — append-only audit sink", () => {
       payload: { type: "approval/requested", sessionId: "wx-s1", approvalId: "appr-1", toolName: "pwsh" },
     });
     await asInbound(bridge).handleMessage(textMessage("1"));
-    // send_wechat file
+    // send_dingtalk file
     const file = path.join(dir, "out.txt");
     fs.writeFileSync(file, "payload");
-    await bridge.handleSendWeChat("wx-s1", { file_path: file });
+    await bridge.handleSendDingTalk("wx-s1", { file_path: file });
 
     const events = readAudit(dir);
     const kinds = events.map((e) => e.event);
     expect(kinds).toContain("inbound");
     expect(kinds).toContain("command");
     expect(kinds).toContain("decision");
-    expect(kinds).toContain("send_wechat-file");
+    expect(kinds).toContain("send_dingtalk-file");
     expect(kinds).toContain("outbound");
 
     const inbound = events.find((e) => e.event === "inbound")!;
@@ -478,7 +481,7 @@ describe("S4 — append-only audit sink", () => {
     expect(JSON.stringify(inbound)).not.toContain("/status");
     const decision = events.find((e) => e.event === "decision")!;
     expect(decision).toMatchObject({ kind: "approval", decision: "allowed-once", tool: "pwsh" });
-    const fileEvent = events.find((e) => e.event === "send_wechat-file")!;
+    const fileEvent = events.find((e) => e.event === "send_dingtalk-file")!;
     expect(fileEvent.result).toBe("allowed");
     expect(fileEvent.path).toBe(file);
     const command = events.find((e) => e.event === "command")!;

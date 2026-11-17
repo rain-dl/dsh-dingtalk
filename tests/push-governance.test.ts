@@ -1,5 +1,5 @@
 /**
- * Push governance: the per-minute cap on agent-initiated `send_wechat`
+ * Push governance: the per-minute cap on agent-initiated `send_dingtalk`
  * pushes, and the inbound allowlist.
  *
  * Both are security-adjacent defaults:
@@ -11,6 +11,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -18,16 +19,23 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 const live: any[] = [];
 
@@ -39,15 +47,16 @@ function makeBridge(patch: Record<string, unknown> = {}) {
     get: () => undefined,
     list: () => [],
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   Object.assign(cfg, patch);
-  const bridge = new WeChatDSHBridge(
+  const bridge = new DingTalkDSHBridge(
     { get: (name: string) => (name === "agents" ? agentsService : undefined), on: () => () => {} },
     cfg,
   );
-  (bridge as any).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "bot", savedAt: "" };
-  // `send_wechat` resolves its recipient through the bound user list, so the
+  (bridge as any).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
+  // `send_dingtalk` resolves its recipient through the bound user list, so the
   // rate-limit cases need one existing WeChat user to push to.
   (bridge as any).state.ensureUser("u1", "C:\\work");
   (bridge as any).state.update("u1", { sessionId: "wx-s1" });
@@ -56,15 +65,10 @@ function makeBridge(patch: Record<string, unknown> = {}) {
 }
 
 function userText(text: string, from = "u1") {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: from,
-    context_token: "tok",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text, { senderId: from });
 }
 
-const texts = () => sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+const texts = () => sendTextMessage.mock.calls.map((c: any) => c[0] as string);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 beforeEach(() => {
@@ -77,24 +81,24 @@ afterEach(async () => {
   for (const bridge of live.splice(0)) await bridge.stop().catch(() => {});
 });
 
-describe("send_wechat per-minute rate limit", () => {
+describe("send_dingtalk per-minute rate limit", () => {
   it("defaults to 10 per minute", () => {
-    expect(defaultConfig().sendWechatRateLimitPerMinute).toBe(10);
+    expect(defaultConfig().sendRateLimitPerMinute).toBe(10);
   });
 
   it("accepts pushes under the limit", async () => {
-    const bridge = makeBridge({ sendWechatRateLimitPerMinute: 3 });
+    const bridge = makeBridge({ sendRateLimitPerMinute: 3 });
     const results = [];
-    for (let i = 0; i < 3; i++) results.push(await bridge.handleSendWeChat("wx-s1", { text: `m${i}` }));
+    for (let i = 0; i < 3; i++) results.push(await bridge.handleSendDingTalk("wx-s1", { text: `m${i}` }));
     expect(results.every((r) => r.ok)).toBe(true);
     expect(sendTextMessage).toHaveBeenCalledTimes(3);
   });
 
   it("refuses the push over the limit and tells the model to stop", async () => {
-    const bridge = makeBridge({ sendWechatRateLimitPerMinute: 2 });
-    await bridge.handleSendWeChat("wx-s1", { text: "one" });
-    await bridge.handleSendWeChat("wx-s1", { text: "two" });
-    const refused = await bridge.handleSendWeChat("wx-s1", { text: "three" });
+    const bridge = makeBridge({ sendRateLimitPerMinute: 2 });
+    await bridge.handleSendDingTalk("wx-s1", { text: "one" });
+    await bridge.handleSendDingTalk("wx-s1", { text: "two" });
+    const refused = await bridge.handleSendDingTalk("wx-s1", { text: "three" });
 
     expect(refused.ok).toBe(false);
     expect(refused.message).toMatch(/rate limited/i);
@@ -106,7 +110,7 @@ describe("send_wechat per-minute rate limit", () => {
   });
 
   it("counts media pushes too — the tool call is what is limited", async () => {
-    const bridge = makeBridge({ sendWechatRateLimitPerMinute: 1 });
+    const bridge = makeBridge({ sendRateLimitPerMinute: 1 });
     // A file the tool is allowed to read: inside the sending session's cwd
     // (the S2 bound refuses anything else, which would confuse the limiter).
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-rate-file-"));
@@ -114,8 +118,8 @@ describe("send_wechat per-minute rate limit", () => {
     const tmp = path.join(dir, `dsh-wx-rate-${Date.now()}.txt`);
     fs.writeFileSync(tmp, "payload");
     try {
-      const first = await bridge.handleSendWeChat("wx-s1", { file_path: tmp });
-      const second = await bridge.handleSendWeChat("wx-s1", { file_path: tmp });
+      const first = await bridge.handleSendDingTalk("wx-s1", { file_path: tmp });
+      const second = await bridge.handleSendDingTalk("wx-s1", { file_path: tmp });
       expect(first.ok).toBe(true);
       expect(second.ok).toBe(false);
       expect(sendMediaMessage).toHaveBeenCalledTimes(1);
@@ -127,36 +131,36 @@ describe("send_wechat per-minute rate limit", () => {
   it("does not extend the window on a refusal", async () => {
     vi.useFakeTimers();
     try {
-      const bridge = makeBridge({ sendWechatRateLimitPerMinute: 1 });
-      const first = await bridge.handleSendWeChat("wx-s1", { text: "a" });
+      const bridge = makeBridge({ sendRateLimitPerMinute: 1 });
+      const first = await bridge.handleSendDingTalk("wx-s1", { text: "a" });
       expect(first.ok).toBe(true);
       // Hammer the limiter; none of these may be counted.
       for (let i = 0; i < 5; i++) {
-        expect((await bridge.handleSendWeChat("wx-s1", { text: "x" })).ok).toBe(false);
+        expect((await bridge.handleSendDingTalk("wx-s1", { text: "x" })).ok).toBe(false);
       }
       vi.advanceTimersByTime(60_001);
-      const after = await bridge.handleSendWeChat("wx-s1", { text: "b" });
+      const after = await bridge.handleSendDingTalk("wx-s1", { text: "b" });
       expect(after.ok).toBe(true);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("0 disables the limit (the gateway window still applies)", async () => {
-    const bridge = makeBridge({ sendWechatRateLimitPerMinute: 0 });
+  it("0 disables the limit entirely", async () => {
+    const bridge = makeBridge({ sendRateLimitPerMinute: 0 });
     for (let i = 0; i < 25; i++) {
-      expect((await bridge.handleSendWeChat("wx-s1", { text: `m${i}` })).ok).toBe(true);
+      expect((await bridge.handleSendDingTalk("wx-s1", { text: `m${i}` })).ok).toBe(true);
     }
-    // No refusal: 0 means unlimited. WeChat's own 10-message window still
-    // caps direct sends, and the rest is parked rather than dropped.
+    // No refusal: 0 means unlimited, and DingTalk has no rolling
+    // 10-message window to fall back on, so every push goes out immediately.
     expect(texts().some((t) => /rate limited/i.test(t))).toBe(false);
-    expect(sendTextMessage.mock.calls.length).toBe(10);
+    expect(sendTextMessage.mock.calls.length).toBe(25);
   });
 
   it("leaves assistant replies unthrottled — only the tool path is gated", async () => {
-    const bridge = makeBridge({ sendWechatRateLimitPerMinute: 1 });
-    await bridge.handleSendWeChat("wx-s1", { text: "push" });
-    expect((await bridge.handleSendWeChat("wx-s1", { text: "push2" })).ok).toBe(false);
+    const bridge = makeBridge({ sendRateLimitPerMinute: 1 });
+    await bridge.handleSendDingTalk("wx-s1", { text: "push" });
+    expect((await bridge.handleSendDingTalk("wx-s1", { text: "push2" })).ok).toBe(false);
     // The user's own answer still goes out.
     await bridge.sendReply("u1", "assistant reply");
     expect(texts()).toContain("assistant reply");

@@ -2,11 +2,11 @@
  * Append-only audit trail for the bridge's security-relevant events.
  *
  * One JSON object per line in `<storageDir>/audit.jsonl`. What is recorded
- * is deliberately shallow: WHO (a masked WeChat id), WHAT happened, and the
+ * is deliberately shallow: WHO (a masked DingTalk staff id), WHAT happened, and the
  * SIZE of a payload — never the message body, never a token, never a full
  * file content. The trail exists so an operator can answer "was a stranger
  * turned away?", "who raised the global permission default?", "which file did
- * the agent push to WeChat?" after the fact, without turning the log itself
+ * the agent push to DingTalk?" after the fact, without turning the log itself
  * into a second copy of the conversation.
  *
  * Bounded by construction: the file is capped at {@link AUDIT_MAX_BYTES} and
@@ -168,7 +168,7 @@ export class AuditLog {
   }
 
   /**
-   * Release the descriptor. Called from `WeChatDSHBridge.stop()` so a plugin
+   * Release the descriptor. Called from `DingTalkDSHBridge.stop()` so a plugin
    * dispose does not leave an open handle behind (a re-`apply()` in the same
    * process must not accumulate them). Auditing continues to work afterwards:
    * the next `record()` simply re-opens.

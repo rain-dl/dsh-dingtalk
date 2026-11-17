@@ -1,34 +1,32 @@
 /**
- * dsh-wechat — Bridge WeChat (iLink bot) to DeepSeek Harness (DSH).
+ * dsh-dingtalk — Bridge DingTalk (Stream Mode robot) to DeepSeek Harness (DSH).
  *
  * Cordis host plugin entry. Loaded through the package's cordis.patch.yml
- * bundle layer (`- insert: - id: dsh-wechat name: 'dsh-wechat'`).
+ * bundle layer (`- insert: - id: dsh-dingtalk name: 'dsh-dingtalk'`).
  *
  * Zero runtime dependencies on `@deepseek-ai/*` packages: every DSH
  * service is read through `ctx.get(...)` and all message/value types are
  * constructed by local vendors or structural shapes.
  */
 
-import { WeChatDSHBridge } from "./bridge/bridge.js";
+import { DingTalkDSHBridge } from "./bridge/bridge.js";
 import { formatHelp } from "./bridge/slash.js";
 import { helpCatalog } from "./help-catalog.js";
 import { ConfigStore, type EditableConfig } from "./config-store.js";
-import { defaultConfig, normalizeWorkStepsConfig, type WeChatDSHConfig, type WorkStepsMode } from "./config.js";
-import { qrSvgFor } from "./qr.js";
-import { sessionIdFrom, sessionIdFromAssembleContext, weChatSurfaceText } from "./surface-prompt.js";
+import { defaultConfig, normalizeWorkStepsConfig, type DingTalkDSHConfig, type WorkStepsMode } from "./config.js";
+import { sessionIdFrom, sessionIdFromAssembleContext, dingTalkSurfaceText } from "./surface-prompt.js";
 export { sessionIdFrom };
 
-export const name = "dsh-wechat";
+export const name = "dsh-dingtalk";
 export const inject: string[] = [];
 
 /** Plugin config accepted from the composition row's `config:` block. */
 export interface PluginConfig {
-  baseUrl?: string;
-  cdnBaseUrl?: string;
-  botType?: string;
   storageDir?: string;
   cwd?: string;
   textChunkLimit?: number;
+  /** 用 AI 卡片承载回答（流式卡片）；关闭后回退为普通消息。 */
+  cardStreaming?: boolean;
   cardTimeoutMs?: number;
   /** @deprecated Folded into `workSteps`; kept for composition-config migration. */
   silent?: boolean;
@@ -61,7 +59,7 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
   // composition object is never mutated. A valid workSteps wins.
   const raw = { ...rawConfig } as Record<string, unknown>;
   normalizeWorkStepsConfig(raw);
-  const baseConfig: WeChatDSHConfig = {
+  const baseConfig: DingTalkDSHConfig = {
     ...defaultConfig(),
     ...pickDefined(raw as PluginConfig),
   };
@@ -84,18 +82,18 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
     effect?: (body: () => unknown) => unknown;
   };
 
-  const bridge = new WeChatDSHBridge(context, config, undefined, configStore);
+  const bridge = new DingTalkDSHBridge(context, config, undefined, configStore);
 
-  // ─── Session event feed: assistant output → WeChat ───
+  // ─── Session event feed: assistant output → DingTalk ───
   context.on("session/event", (session, event) => {
     const sessionId = sessionIdFrom(session);
     if (!sessionId) {
-      console.warn("[dsh-wechat] session/event dropped: no session id on payload");
+      console.warn("[dsh-dingtalk] session/event dropped: no session id on payload");
       return;
     }
     bridge.handleSessionEvent(sessionId, event as { type: string; [k: string]: unknown });
   });
-  console.log("[dsh-wechat] session/event listener attached");
+  console.log("[dsh-dingtalk] session/event listener attached");
   context.on("agent/assistant-stream", (payload) => {
     const { agent, frame } = payload as { agent?: { id?: string }; frame?: import("./dsh/types.js").AssistantStreamFrame };
     if (agent?.id && frame) bridge.handleAssistantStream(agent.id, frame);
@@ -119,7 +117,7 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
     bridge.handleAgentStatus(sessionId, status);
   });
 
-  // ─── Agent errors → WeChat notification ───
+  // ─── Agent errors → DingTalk notification ───
   context.on("agent/error", (payload) => {
     const agentId = (payload as { agent?: { id?: string } })?.agent?.id;
     if (!agentId) return;
@@ -137,14 +135,14 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
     return bridge.applyModelOverride(config as { provider: string; model: string }, agentId);
   });
 
-  // ─── send_wechat tool: agent-initiated push to the bound user ───
+  // ─── send_dingtalk tool: agent-initiated push to the bound user ───
   // (Approval/question cards are fully native — the Host waterfalls below
-  // race WeChat against the GUI so whoever answers first wins.)
+  // race DingTalk against the GUI so whoever answers first wins.)
   //
   // The registration ALWAYS goes through `ctx.effect` / the `ctx.inject`
   // fiber so its disposer is parked on the plugin's fiber: `register()`
   // returns the exact disposer that unregisters the tool, and discarding
-  // it leaves `send_wechat` bound to a stale bridge after the plugin is
+  // it leaves `send_dingtalk` bound to a stale bridge after the plugin is
   // reloaded or removed. Both paths dispose identically — `effect` gives
   // the disposer an explicit, labelled owner and is the host's own idiom
   // (see `packages/host/open-in-app`).
@@ -157,14 +155,14 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
       }>("tools");
       if (!toolsService) return;
 
-      const registerSendWechatTool = () => {
+      const registerSendDingtalkTool = () => {
         const dispose = toolsService.register({
-          name: "send_wechat",
+          name: "send_dingtalk",
           description:
-            "Send a text message or a local file to a WeChat user. " +
-            "If the calling session is bound to a WeChat user, the message goes to that user; " +
-            "otherwise it goes to the first known WeChat user (single-user deployments are the norm). " +
-            "Use this to proactively push results, confirmations, or files to WeChat. " +
+            "Send a text message or a local file to the DingTalk user bound to this DSH install. " +
+            "If the calling session is bound to a DingTalk user, the message goes to that user; " +
+            "otherwise it goes to the first known DingTalk user (single-user deployments are the norm). " +
+            "Use this to proactively push results, confirmations, or files to DingTalk. " +
             "A file must live inside the calling session's working directory or a registered " +
             "workspace, and must be under the configured size limit; anything else is refused.",
           parameters: {
@@ -172,12 +170,12 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
             properties: {
               text: {
                 type: "string",
-                description: "The text message to send to WeChat.",
+                description: "The text message to send to DingTalk.",
               },
               file_path: {
                 type: "string",
                 description:
-                  "Path of a local file to send to WeChat. Must resolve inside the calling "
+                  "Path of a local file to send to DingTalk. Must resolve inside the calling "
                   + "session's working directory or a registered workspace (unless the operator "
                   + "enabled allowAnyFilePath), and must fit maxOutgoingFileBytes.",
               },
@@ -195,7 +193,7 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
             render: (_args: unknown, value: unknown) => [{ type: "text", text: JSON.stringify(value) }],
           },
           async execute(args: { text?: string; file_path?: string }, exec: { agent?: { id?: string } }) {
-            return bridge.handleSendWeChat(exec.agent?.id ?? "", args);
+            return bridge.handleSendDingTalk(exec.agent?.id ?? "", args);
           },
         });
         return () => {
@@ -204,22 +202,22 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
       };
 
       if (typeof context.effect === "function") {
-        context.effect(registerSendWechatTool);
+        context.effect(registerSendDingtalkTool);
       } else {
         // Legacy host without `ctx.effect`: `register()` still binds the
         // tool to the calling (injected) scope, and `ctx.inject` returns
         // the child fiber that owns it, so unload already unregisters it.
-        registerSendWechatTool();
+        registerSendDingtalkTool();
       }
     });
   } else {
-    console.warn("[dsh-wechat] ctx.inject unavailable; send_wechat tool disabled");
+    console.warn("[dsh-dingtalk] ctx.inject unavailable; send_dingtalk tool disabled");
   }
 
   // ─── Approval / question cards: Host waterfalls (GUI-equivalent mirror) ───
   // Untagged listeners are admitted globally by scopeTarget, so a host-level
   // answerer sees every session. prepend:true so we wrap next() (the GUI
-  // terminal answerer) instead of running after it. No WeChat peer →
+  // terminal answerer) instead of running after it. No DingTalk peer →
   // immediately next() so the GUI remains the sole answerer. Errors fall
   // through to next() rather than collapsing the GUI card.
   context.on("approval/request", async (req, next) => {
@@ -227,7 +225,7 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
     try {
       return await bridge.answerApprovalRequest(req as never, nextFn);
     } catch (err) {
-      console.error(`[dsh-wechat] approval/request answerer failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] approval/request answerer failed: ${String(err)}`);
       return nextFn();
     }
   }, { prepend: true });
@@ -236,22 +234,22 @@ export function apply(ctx: unknown, rawConfig: PluginConfig = {}): () => Promise
     try {
       return await bridge.answerQuestionRequest(req as never, nextFn as never);
     } catch (err) {
-      // WeChat /rq cancels by rejecting the waiter; rethrow so the Host
+      // DingTalk /rq cancels by rejecting the waiter; rethrow so the Host
       // settles the ask. ASK_CANCELLED = user closed the card (Web X);
       // ASK_ABORTED = turn/signal abort. Other failures fall through to GUI.
       const code = err && typeof err === "object" ? (err as { code?: string }).code : undefined;
       if (code === "ASK_CANCELLED" || code === "ASK_ABORTED") {
         throw err;
       }
-      console.error(`[dsh-wechat] user-questions/request answerer failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] user-questions/request answerer failed: ${String(err)}`);
       return nextFn();
     }
   }, { prepend: true });
-  console.log("[dsh-wechat] approval/question waterfall answerers attached");
+  console.log("[dsh-dingtalk] approval/question waterfall answerers attached");
 
   // ─── DSH native command registry (ctx.commands) ───
 // When the host composes `@deepseek-ai/dsh-commands`, late-bind the
-// command surface so WeChat can dispatch `/plan`, `/goal`, `/compact`
+// command surface so DingTalk can dispatch `/plan`, `/goal`, `/compact`
 // and any other plugin-registered slash command through the same
 // native handler the GUI uses. If the registry is not composed
 // (minimal headless profiles, host version drift, etc.) we fall through
@@ -265,20 +263,20 @@ if (typeof context.inject === "function") {
       execute: unknown;
     }>("commands");
     if (!commands) {
-      console.warn("[dsh-wechat] ctx.commands unavailable; 原生命令层禁用，回落到本地白名单");
+      console.warn("[dsh-dingtalk] ctx.commands unavailable; 原生命令层禁用，回落到本地白名单");
       return;
     }
     // Cast through the bridge's structural surface — we never reference
     // the actual `@deepseek-ai/dsh-commands` types here, so zero runtime
     // dep is added.
     bridge.attachCommands(commands as never);
-    console.log("[dsh-wechat] 原生命令层已挂载 (/plan、/goal 等通过 ctx.commands 分发)");
+    console.log("[dsh-dingtalk] 原生命令层已挂载 (/plan、/goal 等通过 ctx.commands 分发)");
   });
 } else {
-  console.warn("[dsh-wechat] ctx.inject unavailable; 原生命令层禁用，回落到本地白名单");
+  console.warn("[dsh-dingtalk] ctx.inject unavailable; 原生命令层禁用，回落到本地白名单");
 }
 
-// ─── Dynamic WeChat surface prompt (per-message-source) ───
+// ─── Dynamic DingTalk surface prompt (per-message-source) ───
   // Registered as a GLOBAL RUNTIME CONTEXT (not a prompt section): DSH's
   // system-prompt assembly applies a "complete-section replacement" pass to
   // sections (a preset's complete section replaces ALL ordinary sections,
@@ -287,11 +285,11 @@ if (typeof context.inject === "function") {
   // ("Current runtime context" snapshot) that complete replacement never
   // touches. The context text is evaluated per assembly: the bridge tracks
   // the most recent user-message source per session, and the context returns
-  // the WeChat prompt ONLY while the session's last user message came from
-  // WeChat; otherwise it returns "" (empty contexts are filtered out, so
+  // the DingTalk prompt ONLY while the session's last user message came from
+  // DingTalk; otherwise it returns "" (empty contexts are filtered out, so
   // GUI-driven assemblies are untouched). Global registration means EVERY
-  // agent — old or new, GUI- or WeChat-created, live or resumed — gets the
-  // same dynamic context, so the WeChat prompt follows the message source
+  // agent — old or new, GUI- or DingTalk-created, live or resumed — gets the
+  // same dynamic context, so the DingTalk prompt follows the message source
   // rather than the session's setup path.
   if (typeof context.inject === "function") {
     context.inject(["systemPrompt"], (promptCtx) => {
@@ -305,23 +303,30 @@ if (typeof context.inject === "function") {
         }): unknown;
       }>("systemPrompt");
       if (!systemPrompt) {
-        console.warn("[dsh-wechat] systemPrompt unavailable; WeChat surface prompt disabled");
+        console.warn("[dsh-dingtalk] systemPrompt unavailable; DingTalk surface prompt disabled");
         return;
       }
-      systemPrompt.context({
-        name: "dsh-wechat-surface",
+      const contextDisposer = systemPrompt.context({
+        name: "dsh-dingtalk-surface",
         order: 50,
         text: (context) => {
           const sessionId = sessionIdFromAssembleContext(context);
           const source = sessionId ? bridge.surfaceSourceFor(sessionId) : undefined;
           const cfg = bridge.getConfig();
-          return weChatSurfaceText({
+          return dingTalkSurfaceText({
             enabled: cfg.surfacePromptEnabled,
             prompt: cfg.surfacePrompt,
             source,
           });
         },
       });
+      const disposePrompt = (): void => {
+        if (typeof contextDisposer === "function") (contextDisposer as () => void)();
+      };
+      // The host does not treat an injected callback's return value as a
+      // disposer, so the teardown is parked on the plugin's own fiber.
+      if (typeof context.effect === "function") context.effect(() => disposePrompt);
+      return disposePrompt;
     });
   }
 
@@ -346,60 +351,43 @@ if (typeof context.inject === "function") {
       }>("webServer");
       if (!webServer) return;
 
-      // QR login page (standalone viewer; the settings page is the primary UI).
-      webServer.register({
+      // Every route is bound to THIS plugin instance. Without a disposer a
+      // hot-reloaded plugin leaves the old handlers behind — they keep
+      // answering with the OLD bridge (stale `users`, stale `stream`), which
+      // is exactly how a working DingTalk connection once showed
+      // "已绑定用户：暂无".
+      const routeDisposers: Array<() => void> = [];
+      const register = (route: {
+        kind: "exact" | "prefix";
+        path: string;
+        handler: (req: unknown, res: unknown) => void;
+      }): void => {
+        const disposer = webServer.register(route);
+        if (typeof disposer === "function") routeDisposers.push(disposer as () => void);
+      };
+
+      // Connection status (poll target for the settings page).
+      register({
         kind: "exact",
-        path: "/wechat/qr",
-        handler: (_req, res) => {
-          const response = res as HttpResponse;
-          response.setHeader("Content-Type", "text/html; charset=utf-8");
-          response.setHeader("Cache-Control", "no-store");
-          response.end(QR_PAGE);
-        },
-      });
-      // QR image: the iLink qrcode_img_content URL is an HTML page, not an
-      // image — the URL string is encoded into a QR server-side instead.
-      webServer.register({
-        kind: "exact",
-        path: "/wechat/api/qr-image",
-        handler: (_req, res) => {
-          const status = bridge.getStatus() as { qrUrl?: string };
-          const response = res as HttpResponse;
-          if (!status.qrUrl) {
-            response.statusCode = 404;
-            response.setHeader("Content-Type", "text/plain; charset=utf-8");
-            response.setHeader("Cache-Control", "no-store");
-            response.end("no QR available");
-            return;
-          }
-          response.statusCode = 200;
-          response.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
-          response.setHeader("Cache-Control", "no-store");
-          response.end(qrSvgFor(status.qrUrl));
-        },
-      });
-      // QR page poll endpoint (phase/qrUrl/botId/error).
-      webServer.register({
-        kind: "exact",
-        path: "/wechat/status",
+        path: "/dingtalk/status",
         handler: (_req, res) => {
           sendJson(res, 200, bridge.getStatus());
         },
       });
 
       // Settings-page API.
-      webServer.register({
+      register({
         kind: "exact",
-        path: "/wechat/api/status",
+        path: "/dingtalk/api/status",
         handler: (_req, res) => {
           sendJson(res, 200, bridge.getStatus());
         },
       });
-      webServer.register({
+      register({
         kind: "exact",
-        path: "/wechat/api/help",
+        path: "/dingtalk/api/help",
         handler: (_req, res) => {
-          // `text` stays the verbatim `/help` reply (the WeChat side and any
+          // `text` stays the verbatim `/help` reply (the DingTalk side and any
           // older client keep working); `catalog` is the settings page's
           // plain-language view of the same command set. Both come from this
           // install, so they cannot disagree about which commands exist —
@@ -407,9 +395,9 @@ if (typeof context.inject === "function") {
           sendJson(res, 200, { ok: true, text: formatHelp(), catalog: helpCatalog() });
         },
       });
-      webServer.register({
+      register({
         kind: "exact",
-        path: "/wechat/api/config",
+        path: "/dingtalk/api/config",
         handler: async (req, res) => {
           try {
             const patch = (await readJsonBody(req)) as Partial<EditableConfig>;
@@ -421,31 +409,51 @@ if (typeof context.inject === "function") {
           }
         },
       });
-      webServer.register({
+      // AppKey / AppSecret / RobotCode (the DingTalk equivalent of "log in").
+      // The secret is write-only: the response reports `secretSet`, never it.
+      register({
         kind: "exact",
-        path: "/wechat/api/relogin",
+        path: "/dingtalk/api/credentials",
+        handler: async (req, res) => {
+          try {
+            const patch = (await readJsonBody(req)) as {
+              clientId?: string;
+              clientSecret?: string;
+              robotCode?: string;
+              cardTemplateId?: string;
+            };
+            const result = await bridge.updateCredentials(patch);
+            sendJson(res, result.ok ? 200 : 400, result);
+          } catch (err) {
+            sendJson(res, 400, { ok: false, message: String(err) });
+          }
+        },
+      });
+      register({
+        kind: "exact",
+        path: "/dingtalk/api/reconnect",
         handler: async (_req, res) => {
-          const result = await bridge.relogin();
+          const result = await bridge.reconnect();
           sendJson(res, 200, { ok: result.ok, message: result.message });
         },
       });
-      webServer.register({
+      register({
         kind: "exact",
-        path: "/wechat/api/logout",
+        path: "/dingtalk/api/logout",
         handler: async (_req, res) => {
           const result = await bridge.logout();
           sendJson(res, 200, { ok: result.ok, message: result.message });
         },
       });
       // Per-user toggles (silent / crossSessionNotify) for the WebUI
-      webServer.register({
+      register({
         kind: "prefix",
-        path: "/wechat/api/user/",
+        path: "/dingtalk/api/user/",
         handler: async (req, res) => {
           try {
             const httpReq = req as { url?: string; method?: string; path?: string };
             const rawUrl = (httpReq.url ?? httpReq.path ?? "") as string;
-            const prefix = "/wechat/api/user/";
+            const prefix = "/dingtalk/api/user/";
             const after = rawUrl.startsWith(prefix) ? rawUrl.slice(prefix.length) : rawUrl.split("/").pop() ?? "";
             const userId = decodeURIComponent(after.split("?")[0]!.split("#")[0]!.trim());
             if (!userId) {
@@ -465,9 +473,9 @@ if (typeof context.inject === "function") {
           }
         },
       });
-      webServer.register({
+      register({
         kind: "exact",
-        path: "/wechat/api/user",
+        path: "/dingtalk/api/user",
         handler: async (req, res) => {
           try {
             const patch = (await readJsonBody(req)) as { userId?: string; silent?: boolean; crossSessionNotify?: string };
@@ -499,17 +507,34 @@ if (typeof context.inject === "function") {
       }
       console.log(
         origin
-          ? `[dsh-wechat] Settings UI available: 设置 → WeChat；扫码页 ${origin}/wechat/qr`
-          : "[dsh-wechat] Settings UI available: 设置 → WeChat；扫码页 <DSH 地址>/wechat/qr",
+          ? `[dsh-dingtalk] Settings UI available: 设置 → DingTalk（${origin}/dingtalk/status）`
+          : "[dsh-dingtalk] Settings UI available: 设置 → DingTalk",
       );
+      let routesDisposed = false;
+      const disposeRoutes = (): void => {
+        if (routesDisposed) return;
+        routesDisposed = true;
+        for (const dispose of routeDisposers.reverse()) {
+          try {
+            dispose();
+          } catch {
+            // A route that is already gone is the desired end state.
+          }
+        }
+      };
+      // Park the teardown on the plugin fiber: without it a hot-reloaded
+      // plugin leaves its handlers behind, still answering with the OLD
+      // bridge ("已连接" but 已绑定用户 0).
+      if (typeof context.effect === "function") context.effect(() => disposeRoutes);
+      return disposeRoutes;
     });
   } else {
-    console.log("[dsh-wechat] ctx.inject unavailable; QR page disabled (login QR is logged)");
+    console.log("[dsh-dingtalk] ctx.inject unavailable; settings routes disabled (credentials still load from disk/env)");
   }
 
-  // Start the bridge (token resume or QR login), stop on dispose.
+  // Start the bridge (credentials from file/env), stop on dispose.
   void bridge.start().catch((err) => {
-    console.error(`[dsh-wechat] bridge start failed: ${String(err)}`);
+    console.error(`[dsh-dingtalk] bridge start failed: ${String(err)}`);
   });
 
   const stopBridge = (): Promise<void> => bridge.stop();
@@ -529,8 +554,8 @@ if (typeof context.inject === "function") {
   return stopBridge;
 }
 
-function pickDefined(raw: PluginConfig): Partial<WeChatDSHConfig> {
-  const out: Partial<WeChatDSHConfig> = {};
+function pickDefined(raw: PluginConfig): Partial<DingTalkDSHConfig> {
+  const out: Partial<DingTalkDSHConfig> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (value !== undefined) {
       (out as Record<string, unknown>)[key] = value;
@@ -580,67 +605,3 @@ function readJsonBody(req: unknown): Promise<unknown> {
     stream.on("error", reject);
   });
 }
-
-/** Standalone QR login page (no client build needed). */
-const QR_PAGE = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>DSH 微信登录</title>
-<style>
-  body { font-family: system-ui, sans-serif; background: #f5f5f5; display: flex; justify-content: center; padding: 2rem; }
-  .card { background: #fff; border-radius: 12px; padding: 2rem; max-width: 420px; width: 100%; box-shadow: 0 2px 12px rgba(0,0,0,.08); text-align: center; }
-  h1 { font-size: 1.2rem; margin: 0 0 .5rem; }
-  .state { color: #666; margin: 1rem 0; min-height: 1.5em; }
-  img.qr { width: 260px; height: 260px; border: 1px solid #eee; border-radius: 8px; }
-  .error { color: #c0392b; white-space: pre-wrap; }
-  .ok { color: #27ae60; font-weight: 600; }
-</style>
-</head>
-<body>
-<div class="card">
-  <h1>📱 DSH 微信助手 — 扫码登录</h1>
-  <div id="state" class="state">正在获取二维码…</div>
-  <img id="qr" class="qr" alt="QR" style="display:none" />
-  <div id="err" class="error"></div>
-  <p style="color:#999;font-size:.8rem">用微信扫描二维码，确认登录后本页自动刷新。二维码 5 分钟有效，过期自动刷新。</p>
-</div>
-<script>
-  async function poll() {
-    try {
-      const res = await fetch('/wechat/status');
-      const data = await res.json();
-      const state = document.getElementById('state');
-      const qr = document.getElementById('qr');
-      const err = document.getElementById('err');
-      err.textContent = '';
-      if (data.phase === 'logged-in') {
-        state.className = 'state ok';
-        state.textContent = '✅ 已登录 (Bot: ' + (data.botId || '') + ')';
-        qr.style.display = 'none';
-        return;
-      }
-      if (data.phase === 'failed') {
-        state.textContent = '❌ 登录失败';
-        err.textContent = data.error || '';
-        return;
-      }
-      if (data.phase === 'scaned') {
-        state.textContent = '已扫码，请在微信中确认…';
-      } else {
-        state.textContent = data.qrUrl ? '请用微信扫描下方二维码' : '正在获取二维码…';
-      }
-      if (data.qrUrl) {
-        qr.src = '/wechat/api/qr-image?v=' + encodeURIComponent(data.qrUrl);
-        qr.style.display = 'block';
-      }
-    } catch (e) {
-      document.getElementById('state').textContent = '无法连接 DSH（' + e + '）';
-    }
-    setTimeout(poll, 2000);
-  }
-  poll();
-</script>
-</body>
-</html>`;

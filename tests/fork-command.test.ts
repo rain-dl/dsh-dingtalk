@@ -12,6 +12,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -19,7 +20,7 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
@@ -58,10 +59,17 @@ import {
   renderForkList,
   type TurnView,
 } from "../src/bridge/slash.js";
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { DshOps } from "../src/dsh/ops.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -511,17 +519,12 @@ const SRC_ID = "session-11111111-0000-4000-8000-000000000000";
 const CHILD_ID = "session-22222222-0000-4000-8000-000000000000";
 
 function textMessage(text: string, from = "u1") {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: from,
-    context_token: "tok",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text, { senderId: from });
 }
 
 const asInbound = (bridge: unknown) => bridge as { handleMessage(m: unknown): Promise<void> };
-const lastReply = () => String(sendTextMessage.mock.calls.at(-1)?.[1] ?? "");
-const replies = () => sendTextMessage.mock.calls.map((c) => String(c[1]));
+const lastReply = () => String(sendTextMessage.mock.calls.at(-1)?.[0] ?? "");
+const replies = () => sendTextMessage.mock.calls.map((c) => String(c[0]));
 
 function makeAgent(id: string, events: readonly Ev[], title?: string) {
   const log: Ev[] = title === undefined
@@ -567,16 +570,11 @@ function makeBridge(opts: {
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
-  const bridge = new WeChatDSHBridge(ctx as never, cfg);
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  const bridge = new DingTalkDSHBridge(ctx as never, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   const state = (bridge as unknown as {
     state: {
       ensureUser(u: string, cwd: string, o?: { silent?: boolean }): unknown;
@@ -685,16 +683,11 @@ describe("/fork in the bridge", () => {
           : undefined,
       on: () => () => {},
     };
-    const cfg = defaultConfig();
+const cfg = defaultConfig();
+    cfg.cardStreaming = false;
     cfg.storageDir = dir;
-    const bridge = new WeChatDSHBridge(ctx as never, cfg);
-    (bridge as unknown as { token: unknown }).token = {
-      baseUrl: "https://gw",
-      token: "t",
-      accountId: "b1",
-      userId: "u",
-      savedAt: "",
-    };
+    const bridge = new DingTalkDSHBridge(ctx as never, cfg);
+    (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     const state = (bridge as unknown as {
       state: { ensureUser(u: string, cwd: string): unknown; update(u: string, p: unknown): void; getUser(u: string): { sessionId: string } | undefined };
     }).state;

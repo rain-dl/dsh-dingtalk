@@ -21,24 +21,33 @@ import fs from "node:fs";
 
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: vi.fn().mockResolvedValue(undefined),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
 
 function makeBridge(cards = true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-push-"));
   const ctx = { get: () => undefined, on: () => () => {} };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   cfg.crossSessionNotify = cards;
   cfg.notifyTaskEvents = false;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   const store = (bridge as unknown as {
     state: {
       ensureUser(u: string, c: string): unknown;
@@ -48,7 +57,7 @@ function makeBridge(cards = true) {
   // User currently in session A. Session B is the "other" (non-current) session.
   store.ensureUser("u1", "C:\\work");
   store.update("u1", { sessionId: "A" });
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://x", token: "t" };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   return bridge;
 }
 
@@ -95,7 +104,7 @@ function questionResolvedFrame(rpcId: string, sessionId = "B") {
 /** Full-card messages (question content or approval tool lines). */
 function cardMessages(): string[] {
   return sendTextMessage.mock.calls
-    .map((call) => call[1] as string)
+    .map((call) => call[0] as string)
     .filter((text) => text.includes("Continue?") || text.includes("pwsh"));
 }
 
@@ -138,7 +147,7 @@ describe("pushed-card dedupe: question cards", () => {
     anyBridge.handleMuxFrame(questionFrame("q-2", "B"));
     await flushPushes();
 
-    const texts = sendTextMessage.mock.calls.map((c) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c) => c[0] as string);
     const second = texts.find((t) => t.includes("Continue?"));
     expect(second).toBeDefined();
     expect(second).toContain("提问卡 2/2");
@@ -287,7 +296,7 @@ describe("/history resend", () => {
     sendTextMessage.mockClear();
 
     await anyBridge.resendPendingCardsForHistory("u1");
-    const texts = sendTextMessage.mock.calls.map((c) => c[1] as string);
+    const texts = sendTextMessage.mock.calls.map((c) => c[0] as string);
     expect(texts.some((t) => t.includes("2 张待处理卡片"))).toBe(true);
     expect(cardMessages()).toHaveLength(2);
   });

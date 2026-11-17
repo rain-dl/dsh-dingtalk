@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { formatQuestionForWeChat, parseQuestionReply, buildAnswer } from "../src/adapter/question-format.js";
+import { formatQuestionForDingTalk, parseQuestionReply, buildAnswer } from "../src/adapter/question-format.js";
 import type { AskUserQuestionItem } from "../src/dsh/types.js";
 
 const single: AskUserQuestionItem[] = [
@@ -24,9 +24,9 @@ const multi: AskUserQuestionItem[] = [
   { id: "q2", question: "Why?", options: [{ label: "Performance" }, { label: "Ecosystem" }] },
 ];
 
-describe("formatQuestionForWeChat", () => {
+describe("formatQuestionForDingTalk", () => {
   it("renders a single question with options and hint", () => {
-    const out = formatQuestionForWeChat(single);
+    const out = formatQuestionForDingTalk(single);
     expect(out).toContain("❓ [Confirm]");
     expect(out).toContain("1. Yes, continue — proceed with the change");
     expect(out).toContain("2. No, stop — abort");
@@ -36,7 +36,7 @@ describe("formatQuestionForWeChat", () => {
   });
 
   it("renders multi-question with Qn hints", () => {
-    const out = formatQuestionForWeChat(multi);
+    const out = formatQuestionForDingTalk(multi);
     expect(out).toContain("问题 1/2");
     expect(out).toContain('Q1=1 Q2=2');
   });

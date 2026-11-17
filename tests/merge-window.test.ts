@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundAttachment, inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -21,17 +22,38 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The attachment download is the one external call this file must not make.
+vi.mock("../src/dingtalk/media.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../src/dingtalk/media.js")>();
+  return {
+    ...original,
+    downloadAttachment: async () => ({
+      bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]),
+      fileName: "upload.bin",
+      mimeType: "image/png",
+      kind: "image" as const,
+    }),
+  };
+});
+
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { ConfigStore } from "../src/config-store.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 import {
   formatHelp,
   helpTopicBlock,
@@ -88,44 +110,24 @@ function makeBridge(patch: Patch = {}) {
   // `mergeEnabled` is OFF by default in production; every case in THIS file is
   // about the window's behaviour once it is on, so the harness turns it on
   // unless the case is explicitly about the default or about switching.
-  const cfg = { ...defaultConfig(), storageDir: dir, mergeEnabled: true, ...patch };
-  const bridge = new WeChatDSHBridge(
+  const cfg = { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeEnabled: true, ...patch };
+  const bridge = new DingTalkDSHBridge(
     { get: (name: string) => (name === "agents" ? agentsService : undefined), on: () => () => {} },
     cfg,
   );
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "bot",
-    savedAt: "",
-  };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   live.push(bridge);
   return { bridge, received, dir, cfg };
 }
 
 /** One inbound text message; `create_time_ms` drives the out-of-order guard. */
 function text(text: string, createTimeMs?: number) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    ...(createTimeMs !== undefined ? { create_time_ms: createTimeMs } : {}),
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text, { createdAt: createTimeMs });
 }
 
 /** A text message carrying an image item — never merged. */
 function textWithImage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [
-      { type: 1, text_item: { text } },
-      { type: 2, image_item: {} },
-    ],
-  };
+  return inboundAttachment("image", { text: text });
 }
 
 const asInbound = (bridge: unknown) => bridge as { handleMessage(m: unknown): Promise<void> };
@@ -276,7 +278,7 @@ describe("merge window: forced release and in-flight batches", () => {
     // flushing under test are the real ones (driven through handleMessage).
     // The sink is `forwardBlocksToAgent` — the merge dispatcher assembles
     // blocks and hands them over there (it no longer builds a synthetic
-    // WeixinMessage), so the first block is the joined batch text.
+    // InboundMessage), so the first block is the joined batch text.
     vi.spyOn(bridge as never, "forwardBlocksToAgent" as never).mockImplementation((async (
       _user: unknown,
       blocks: Array<{ text?: string }>,
@@ -337,14 +339,22 @@ describe("merge window: non-text items are never merged", () => {
     await inbound.handleMessage(text("先说的话"));
     expect(received).toHaveLength(0);
     await inbound.handleMessage(textWithImage("看这张图"));
-    expect(texts(received)).toEqual(["先说的话", "看这张图"]);
+    // Two turns: the buffered prose, then the attachment message. The
+    // attachment turn carries its caption PLUS the pointer block
+    // ("[收到图片] 文件已保存到: …"), so it is matched by content.
+    expect(texts(received)).toHaveLength(2);
+    expect(texts(received)[0]).toBe("先说的话");
+    expect(texts(received)[1]).toContain("看这张图");
+    expect(texts(received)[1]).toContain("[收到图片]");
   });
 
   it("a media item with nothing buffered goes straight through", async () => {
     const { bridge, received } = makeBridge({ mergeSilenceMs: 60_000 });
     const inbound = asInbound(bridge);
     await inbound.handleMessage(textWithImage("只有图"));
-    expect(texts(received)).toEqual(["只有图"]);
+    expect(texts(received)).toHaveLength(1);
+    expect(texts(received)[0]).toContain("只有图");
+    expect(texts(received)[0]).toContain("[收到图片]");
   });
 });
 
@@ -375,13 +385,11 @@ describe("merge window: switch and persistence", () => {
       get: () => undefined,
       list: () => [],
     };
-    const bridge = new WeChatDSHBridge(
+    const bridge = new DingTalkDSHBridge(
       { get: (name: string) => (name === "agents" ? agentsService : undefined), on: () => () => {} },
-      { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 60_000 },
+      { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 60_000 },
     );
-    (bridge as unknown as { token: unknown }).token = {
-      baseUrl: "https://gw", token: "t", accountId: "b1", userId: "bot", savedAt: "",
-    };
+    (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     live.push(bridge);
     const inbound = asInbound(bridge);
     await inbound.handleMessage(text("一"));
@@ -403,7 +411,7 @@ describe("merge window: switch and persistence", () => {
     const inbound = asInbound(bridge);
     await inbound.handleMessage(text("待合并"));
     await inbound.handleMessage(text("/merge"));
-    const status = sendTextMessage.mock.calls.map((c) => String(c[1])).find((t) => t.includes("打字合并"));
+    const status = sendTextMessage.mock.calls.map((c) => String(c[0])).find((t) => t.includes("打字合并"));
     expect(status).toBeTruthy();
     expect(status).toContain("上限 4 条");
     expect(status).toContain("暂存 1 条");
@@ -421,7 +429,7 @@ describe("merge window: switch and persistence", () => {
 
     // The held message was delivered as one turn BEFORE the confirmation.
     expect(texts(received)).toEqual(["别丢掉我"]);
-    const replies = sendTextMessage.mock.calls.map((c) => String(c[1]));
+    const replies = sendTextMessage.mock.calls.map((c) => String(c[0]));
     expect(replies.some((r) => r.includes("打字合并已关闭"))).toBe(true);
     expect(store.stored().mergeEnabled).toBe(false);
     expect((bridge as unknown as { config: { mergeEnabled: boolean } }).config.mergeEnabled).toBe(false);
@@ -434,7 +442,7 @@ describe("merge window: switch and persistence", () => {
     await asInbound(bridge).handleMessage(text("/merge on"));
     expect(store.stored().mergeEnabled).toBe(true);
     expect((bridge as unknown as { config: { mergeEnabled: boolean } }).config.mergeEnabled).toBe(true);
-    const replies = sendTextMessage.mock.calls.map((c) => String(c[1]));
+    const replies = sendTextMessage.mock.calls.map((c) => String(c[0]));
     expect(replies.join("\n")).toContain("打字合并已开启");
   });
 });

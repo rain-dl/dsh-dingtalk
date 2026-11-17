@@ -13,6 +13,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -20,24 +21,24 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-vi.mock("../src/weixin/api.js", () => ({
-  sendTyping: () => Promise.resolve(undefined),
-  getConfig: () => Promise.resolve({ typing_ticket: "tk" }),
-  isSessionTimeoutError: () => false,
-  isMessageLimitError: () => false,
-  isInvalidRequestError: () => false,
-}));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 interface EventLike {
   type: string;
@@ -105,22 +106,18 @@ function turnWithInjection(injected: EventLike[]): EventLike[] {
 }
 
 function textMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text);
 }
 
 const asInbound = (bridge: unknown) => bridge as { handleMessage(m: unknown): Promise<void> };
-const lastReply = () => String(sendTextMessage.mock.calls.at(-1)?.[1] ?? "");
+const lastReply = () => String(sendTextMessage.mock.calls.at(-1)?.[0] ?? "");
 
-function boundBridge(ctx: { get(name: string): unknown; on(): () => void }): WeChatDSHBridge {
-  const cfg = defaultConfig();
+function boundBridge(ctx: { get(name: string): unknown; on(): () => void }): DingTalkDSHBridge {
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-hist-prov-"));
-  const bridge = new WeChatDSHBridge(ctx as never, cfg);
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t" };
+  const bridge = new DingTalkDSHBridge(ctx as never, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   const state = (bridge as unknown as {
     state: { ensureUser(u: string, cwd: string): unknown; update(u: string, p: unknown): void };
   }).state;
@@ -129,7 +126,7 @@ function boundBridge(ctx: { get(name: string): unknown; on(): () => void }): WeC
   return bridge;
 }
 
-function makeLiveBridge(events: EventLike[]): WeChatDSHBridge {
+function makeLiveBridge(events: EventLike[]): DingTalkDSHBridge {
   const agent = { session: { snapshotEvents: () => events } };
   const agentsService = {
     create: async () => undefined,
@@ -140,7 +137,7 @@ function makeLiveBridge(events: EventLike[]): WeChatDSHBridge {
   return boundBridge({ get: (name: string) => (name === "agents" ? agentsService : undefined), on: () => () => {} });
 }
 
-function makeColdBridge(query: Record<string, unknown>): WeChatDSHBridge {
+function makeColdBridge(query: Record<string, unknown>): DingTalkDSHBridge {
   return boundBridge({ get: (name: string) => (name === "sessionQuery" ? query : undefined), on: () => () => {} });
 }
 

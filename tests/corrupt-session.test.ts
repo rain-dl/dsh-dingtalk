@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -14,17 +15,24 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { AgentStore } from "../src/dsh/sessions.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 import type { UserState } from "../src/state.js";
 
 const CORRUPT_ID = "session-6bc101a5-501f-4b6c-bdb2-77bc083d30eb";
@@ -40,13 +48,8 @@ function makeUser(sessionId: string): UserState {
   };
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
 describe("AgentStore.ensure replaceOnResumeFailure", () => {
@@ -131,18 +134,13 @@ describe("forwarding replaces a corrupt bound session", () => {
       get: (name: string) => (name === "agents" ? agentsService : undefined),
       on: () => () => {},
     };
-    const cfg = defaultConfig();
+const cfg = defaultConfig();
+    cfg.cardStreaming = false;
     cfg.storageDir = dir;
     // Merge window off (0ms) — see the note in the other fixture.
     cfg.mergeSilenceMs = 0;
-    const bridge = new WeChatDSHBridge(ctx, cfg);
-    (bridge as unknown as { token: unknown }).token = {
-      baseUrl: "https://gw",
-      token: "t",
-      accountId: "b1",
-      userId: "u",
-      savedAt: "",
-    };
+    const bridge = new DingTalkDSHBridge(ctx, cfg);
+    (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     const anyBridge = bridge as unknown as {
       state: {
         ensureUser(u: string, c: string): { sessionId: string };
@@ -154,7 +152,7 @@ describe("forwarding replaces a corrupt bound session", () => {
     anyBridge.state.ensureUser("u1", "C:\\work");
     anyBridge.state.update("u1", { sessionId: CORRUPT_ID });
 
-    await anyBridge.handleMessage(wechatTextMessage("你好啊"));
+    await anyBridge.handleMessage(dingtalkTextMessage("你好啊"));
 
     const user = anyBridge.state.getUser("u1")!;
     expect(user.sessionId).not.toBe(CORRUPT_ID);
@@ -162,7 +160,7 @@ describe("forwarding replaces a corrupt bound session", () => {
     expect(created).toEqual([user.sessionId]);
     expect(received.length).toBe(1);
 
-    const replies = sendTextMessage.mock.calls.map((c) => String(c[1]));
+    const replies = sendTextMessage.mock.calls.map((c) => String(c[0]));
     expect(replies.some((t) => t.includes(`原会话 ${CORRUPT_ID} 已损坏`))).toBe(true);
     expect(replies.some((t) => t.includes(`已新建会话 ${user.sessionId}`))).toBe(true);
 
@@ -216,19 +214,14 @@ describe("/s new does not resume the bound session via native dispatch", () => {
       },
       on: () => () => {},
     };
-    const cfg = defaultConfig();
+const cfg = defaultConfig();
+    cfg.cardStreaming = false;
     cfg.storageDir = dir;
     // Merge window off (0ms): the corrupt-session replacement must be visible
     // on the very message that triggers it, not behind a silence timer.
     cfg.mergeSilenceMs = 0;
-    const bridge = new WeChatDSHBridge(ctx, cfg);
-    (bridge as unknown as { token: unknown }).token = {
-      baseUrl: "https://gw",
-      token: "t",
-      accountId: "b1",
-      userId: "u",
-      savedAt: "",
-    };
+    const bridge = new DingTalkDSHBridge(ctx, cfg);
+    (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
     bridge.attachCommands(commands as never);
     const anyBridge = bridge as unknown as {
       state: {
@@ -241,14 +234,14 @@ describe("/s new does not resume the bound session via native dispatch", () => {
     anyBridge.state.ensureUser("u1", "C:\\work");
     anyBridge.state.update("u1", { sessionId: CORRUPT_ID });
 
-    await anyBridge.handleMessage(wechatTextMessage("/s new"));
+    await anyBridge.handleMessage(dingtalkTextMessage("/s new"));
 
     expect(resume).not.toHaveBeenCalled();
     expect(create).toHaveBeenCalledTimes(1);
     const user = anyBridge.state.getUser("u1")!;
     expect(user.sessionId).not.toBe(CORRUPT_ID);
     expect(user.sessionId).toMatch(/^session-/);
-    const body = String(sendTextMessage.mock.calls[0]?.[1]);
+    const body = String(sendTextMessage.mock.calls[0]?.[0]);
     expect(body).toContain(`原会话 ${CORRUPT_ID} 已损坏`);
     expect(body).toContain("已新建会话");
   });

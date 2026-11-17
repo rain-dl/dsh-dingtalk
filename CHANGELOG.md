@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-16
+
+### Changed
+
+- **IM 连接层由微信 iLink 替换为钉钉（Stream 模式）。** 插件从「微信桥」变成「钉钉桥」，包名由 `dsh-wechat` 改为 `dsh-dingtalk`，用户面文案、帮助目录与文档同步改为钉钉语境；命令集（`/help` `/status` `/workspace` `/session` `/fork` `/preset` `/model` `/perm` `/reasoning` `/enter` `/steps` `/merge` `/media` `/at` `/notify` `/history` `/skill` `/flush` `/surface` `/raw` `/stop` `/next` `/rq`）保持不变。
+  - **收消息**：长轮询换成钉钉 **Stream 模式长连接**（企业内部应用机器人），回调 topic `/v1.0/im/bot/messages/get`；每帧先回 ack 再处理，慢回复不会造成重复消息，message id 另有本地去重。
+  - **发消息**：优先用本次入站消息的 **会话 webhook** 回复，webhook 过期（约 1.5 小时）后自动改走 `/v1.0/robot/oToMessages/batchSend`。
+  - **回答呈现**：改用 **AI 卡片**流式输出（`/v1.0/card/instances/createAndDeliver` + `/v1.0/card/streaming`，更新节流、latest-wins）；卡片创建失败自动回退成普通文本消息，卡片中途失败会显式收尾。工作状态改用 message reaction（🤔思考中，轮次结束自动撤销）代替原来的「正在输入」。
+  - **附件**：入站的图片/文件先拿 `downloadCode` 换签名 URL 再下载；出站走 `oapi media/upload` + `sampleFile` / `sampleImageMsg`。
+  - **凭据与设置页**：二维码登录改为凭据配置，在 **设置 → 钉钉** 填 AppKey（Client ID）/ AppSecret / RobotCode（卡片模板 ID 可选），或通过 `DINGTALK_CLIENT_ID` / `DINGTALK_CLIENT_SECRET` / `DINGTALK_ROBOT_CODE` / `DINGTALK_CARD_TEMPLATE_ID` 注入；凭据落在 `~/.dsh-dingtalk/credentials.json`（`0600`），**不再扫码**。设置页 API 路由改为 `/dingtalk/api/status|help|config|credentials|reconnect|logout|user`，状态页挂在 `/dingtalk/status`。
+  - **目录结构**：删除 `src/weixin/`，新增 `src/dingtalk/{types,api,stream,credentials,send,card,media}.ts`；存储目录默认 `~/.dsh-dingtalk`。
+  - 工具 `send_wechat` 更名为 `send_dingtalk`（发文件、发消息的能力与边界不变）。
+
+### Removed
+
+- **微信 iLink 的两条推送限制随之消失**：单窗口最多连发 10 条的限制、以及「最后一次互动后 24 小时内才能主动发消息」的窗口都不再存在；`/next` 保留，但只用于发送失败或被限流而暂存的消息。
+- 二维码登录 / 「重新扫码」流程整体移除；`/surface` 的历史别名 `/wxprompt` 为兼容保留。
+- `iLink` 语音条目（`voice_item`）相关的专用分支：钉钉默认把入站语音转写成文字。
+
+> 下方 `0.16.2` 及更早的条目收录于原 `dsh-wechat`（微信 iLink 版本），仅作历史保留，未做改写。
+
 ## [0.16.2] - 2026-11-09
 
 ### Fixed
@@ -977,7 +998,7 @@
 - 微信会话未挂载 agent preset 导致工具缺失（pwsh 等）
 - `/s list` 在微信端换行错乱（改为一行制）
 
-## [0.1.0] - 2026-08-15
+## [0.1.0-dsh-wechat] - 2026-08-15
 
 ### Added
 
@@ -994,5 +1015,4 @@
 - 断点续传：`sync-buf` 与会话映射持久化，重启后自动恢复
 - Preset/权限/模型默认值与 GUI 设置页同源同步（DSH 设置文档）
 - 微信 10 条/轮发送限制：自动缓存 + `/next` 继续，第 8 条起提醒
-
 

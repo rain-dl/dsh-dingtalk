@@ -21,7 +21,7 @@ import path from "node:path";
 const TEST_TEMP_PREFIXES = [
   "dsh-wx-",
   "dsh-home-",
-  "dsh-wechat-",
+  "dsh-dingtalk-",
   "wx-process-",
   "send-wechat-",
 ];

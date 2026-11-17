@@ -152,7 +152,7 @@ git push origin main --tags
 
 > **前置条件**：在仓库 Settings → Secrets and variables → Actions 中配置 `DSH_WECHAT` secret，值为 npm 的 Automation Token（`npm token create --type automation` 生成）。名字必须与 `release.yml` 里 `NODE_AUTH_TOKEN: ${{ secrets.DSH_WECHAT }}` 一致，否则发布这一步会认证失败。
 
-> **发布后核对**：npm 提示「Your package is being processed」后通常要等 1–3 分钟才可查。用 `npm view dsh-wechat version` 确认 `latest` 已指向新版本——`publish-npm` 显示成功只代表上传完成，registry 生效有延迟。
+> **发布后核对**：npm 提示「Your package is being processed」后通常要等 1–3 分钟才可查。用 `npm view dsh-dingtalk version` 确认 `latest` 已指向新版本——`publish-npm` 显示成功只代表上传完成，registry 生效有延迟。
 
 ### 失败时怎么办
 
@@ -162,6 +162,6 @@ git push origin main --tags
 | `release` 红（CHANGELOG 缺该版本段落） | 无 npm 版本 | 补 CHANGELOG 后重打 tag |
 | `publish-npm` 红 | Release 已存在、npm 没有 | `gh run rerun <run-id>` 重跑即可，**不需要**重打 tag |
 
-> 重打 tag 的前提是 npm 上**还没有**这个版本，先 `npm view dsh-wechat@X.Y.Z version` 确认 404。
+> 重打 tag 的前提是 npm 上**还没有**这个版本，先 `npm view dsh-dingtalk@X.Y.Z version` 确认 404。
 
 ---

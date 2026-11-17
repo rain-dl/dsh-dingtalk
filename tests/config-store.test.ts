@@ -11,29 +11,29 @@ import { DEFAULT_SURFACE_PROMPT, defaultConfig, LEGACY_SURFACE_PROMPTS } from ".
 
 describe("ConfigStore", () => {
   it("resolves defaults when nothing is stored", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       const base = defaultConfig();
-      base.baseUrl = "https://custom.example.com";
+      base.textChunkLimit = 1200;
       const resolved = store.resolve(base);
-      expect(resolved.baseUrl).toBe("https://custom.example.com");
-      expect(resolved.textChunkLimit).toBe(4000);
+      // The composition value wins while nothing is stored.
+      expect(resolved.textChunkLimit).toBe(1200);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("stored values override composition config", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
-      store.update({ baseUrl: "https://stored.example.com", cwd: "F:\\work" });
+      store.update({ textChunkLimit: 4321, cwd: "F:\\work" });
 
       const base = defaultConfig();
-      base.baseUrl = "https://composition.example.com";
+      base.textChunkLimit = 999;
       const resolved = store.resolve(base);
-      expect(resolved.baseUrl).toBe("https://stored.example.com");
+      expect(resolved.textChunkLimit).toBe(4321);
       expect(resolved.cwd).toBe("F:\\work");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -41,7 +41,7 @@ describe("ConfigStore", () => {
   });
 
   it("persists across instances and ignores unknown keys", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({ cwd: "F:\\work", unknownKey: 42 } as never);
@@ -58,7 +58,7 @@ describe("ConfigStore", () => {
   });
 
   it("persists notifyTaskEvents as a global boolean", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({ notifyTaskEvents: true });
@@ -71,7 +71,7 @@ describe("ConfigStore", () => {
   });
 
   it("persists workSteps as an enum and rejects anything else", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       expect(store.update({ workSteps: "minimal" }).workSteps).toBe("minimal");
@@ -93,7 +93,7 @@ describe("ConfigStore", () => {
   });
 
   it("persists the finalOnly windows and rejects non-positive or non-numeric values", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({ finalOnlyIdleMs: 15_000, finalOnlyCeilingMs: 120_000 });
@@ -124,7 +124,7 @@ describe("ConfigStore", () => {
   });
 
   it("persists surfacePromptEnabled and surfacePrompt", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({
@@ -145,7 +145,7 @@ describe("ConfigStore", () => {
   });
 
   it("drops a stored superseded default prompt so the new default applies", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const legacy = LEGACY_SURFACE_PROMPTS[0]!;
       fs.writeFileSync(
@@ -165,7 +165,7 @@ describe("ConfigStore", () => {
   });
 
   it("keeps a genuinely edited prompt that merely resembles the default", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const edited = DEFAULT_SURFACE_PROMPT + " 另外请用简体中文。";
       fs.writeFileSync(
@@ -181,7 +181,7 @@ describe("ConfigStore", () => {
     }
   });
 
-  it("ignores non-boolean surfacePromptEnabled and non-string surfacePrompt", () => {    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+  it("ignores non-boolean surfacePromptEnabled and non-string surfacePrompt", () => {    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({
@@ -195,44 +195,44 @@ describe("ConfigStore", () => {
     }
   });
 
-  it("persists sendWechatRateLimitPerMinute and accepts 0 as 'unlimited'", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+  it("persists sendRateLimitPerMinute and accepts 0 as 'unlimited'", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
-      store.update({ sendWechatRateLimitPerMinute: 25 });
-      expect(new ConfigStore(dir).stored().sendWechatRateLimitPerMinute).toBe(25);
+      store.update({ sendRateLimitPerMinute: 25 });
+      expect(new ConfigStore(dir).stored().sendRateLimitPerMinute).toBe(25);
 
-      store.update({ sendWechatRateLimitPerMinute: 0 });
-      expect(new ConfigStore(dir).stored().sendWechatRateLimitPerMinute).toBe(0);
+      store.update({ sendRateLimitPerMinute: 0 });
+      expect(new ConfigStore(dir).stored().sendRateLimitPerMinute).toBe(0);
 
       const reloaded = new ConfigStore(dir);
-      expect(reloaded.resolve(defaultConfig()).sendWechatRateLimitPerMinute).toBe(0);
+      expect(reloaded.resolve(defaultConfig()).sendRateLimitPerMinute).toBe(0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("rejects a non-finite or negative rate limit", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
-      store.update({ sendWechatRateLimitPerMinute: 7 });
+      store.update({ sendRateLimitPerMinute: 7 });
       // A negative limit would refuse EVERY push, so it is not a valid "off".
-      store.update({ sendWechatRateLimitPerMinute: -1 });
-      expect(new ConfigStore(dir).stored().sendWechatRateLimitPerMinute).toBe(7);
-      store.update({ sendWechatRateLimitPerMinute: Number.NaN });
-      expect(new ConfigStore(dir).stored().sendWechatRateLimitPerMinute).toBe(7);
-      store.update({ sendWechatRateLimitPerMinute: Number.POSITIVE_INFINITY });
-      expect(new ConfigStore(dir).stored().sendWechatRateLimitPerMinute).toBe(7);
-      store.update({ sendWechatRateLimitPerMinute: "10" as never });
-      expect(new ConfigStore(dir).stored().sendWechatRateLimitPerMinute).toBe(7);
+      store.update({ sendRateLimitPerMinute: -1 });
+      expect(new ConfigStore(dir).stored().sendRateLimitPerMinute).toBe(7);
+      store.update({ sendRateLimitPerMinute: Number.NaN });
+      expect(new ConfigStore(dir).stored().sendRateLimitPerMinute).toBe(7);
+      store.update({ sendRateLimitPerMinute: Number.POSITIVE_INFINITY });
+      expect(new ConfigStore(dir).stored().sendRateLimitPerMinute).toBe(7);
+      store.update({ sendRateLimitPerMinute: "10" as never });
+      expect(new ConfigStore(dir).stored().sendRateLimitPerMinute).toBe(7);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("persists allowedUsers as an array of strings", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({ allowedUsers: ["wxid_a", "wxid_b"] });
@@ -244,7 +244,7 @@ describe("ConfigStore", () => {
   });
 
   it("rejects a non-array or non-string-membered allowedUsers", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({ allowedUsers: ["wxid_ok"] });
@@ -262,7 +262,7 @@ describe("ConfigStore", () => {
   });
 
   it("sanitises a hand-edited allowedUsers read straight from config.json", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       fs.writeFileSync(
         path.join(dir, "config.json"),
@@ -281,7 +281,7 @@ describe("ConfigStore", () => {
 
   it("defaults the push governance switches to off / empty", () => {
     const cfg = defaultConfig();
-    expect(cfg.sendWechatRateLimitPerMinute).toBe(10);
+    expect(cfg.sendRateLimitPerMinute).toBe(10);
     expect(cfg.allowedUsers).toEqual([]);
   });
 
@@ -302,7 +302,7 @@ describe("ConfigStore", () => {
   });
 
   it("persists the new booleans and numbers with type guards", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       store.update({
@@ -335,7 +335,7 @@ describe("ConfigStore", () => {
   });
 
   it("sanitises hand-edited hardening keys read straight from config.json", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
         mergeEnabled: "no",
@@ -374,7 +374,7 @@ describe("ConfigStore", () => {
   });
 
   it("persists the 图片/文件 switches with the same type guards as the merge ones", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       // `true` on purpose: it is NOT the default, so reading it back proves the
@@ -402,7 +402,7 @@ describe("ConfigStore", () => {
   });
 
   it("sanitises hand-edited 图片/文件 keys read straight from config.json", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
         mediaMergeEnabled: "on",
@@ -428,7 +428,7 @@ describe("ConfigStore", () => {
     // `statusMode` is not a boolean: it has exactly two spellings, and a
     // hand-edited `"verbose"` must not reach `/status` as an unknown mode
     // (which every comparison would read as "not brief", i.e. silently full).
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       const store = new ConfigStore(dir);
       expect(store.update({ statusMode: "full" }).statusMode).toBe("full");
@@ -447,7 +447,7 @@ describe("ConfigStore", () => {
   });
 
   it("defaults statusMode to brief and sanitises a hand-edited file", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       expect(defaultConfig().statusMode).toBe("brief");
 
@@ -468,7 +468,7 @@ describe("ConfigStore", () => {
   });
 
   it("drops keys this version no longer knows instead of round-tripping them", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
     try {
       fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
         // A switch from a hypothetical other version: unknown here, so it must
@@ -499,7 +499,7 @@ describe("ConfigStore", () => {
       [{ workSteps: "junk" }, "standard"],
     ];
     for (const [raw, expected] of cases) {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-cfg-"));
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cfg-"));
       try {
         fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(raw), "utf-8");
         const store = new ConfigStore(dir);

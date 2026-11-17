@@ -36,7 +36,7 @@ import {
   parseRejectQuestionCommand,
   parsePnCardReply,
 } from "../src/bridge/slash.js";
-import { formatForWeChat } from "../src/adapter/outbound.js";
+import { formatForDingTalk } from "../src/adapter/outbound.js";
 
 const catalog = helpCatalog();
 const client = readFileSync(fileURLToPath(new URL("../src/client.js", import.meta.url)), "utf8");
@@ -314,16 +314,16 @@ describe("help catalog ↔ /help drift guard", () => {
   });
 
   it("survives the WeChat markdown filter untouched", () => {
-    // `formatForWeChat` strips some markdown constructs. If it rewrote the
+    // `formatForDingTalk` strips some markdown constructs. If it rewrote the
     // help text, users would see mangled markup — and the listing's whole
     // point is that it renders.
     const help = formatHelp([
       { name: "plan", description: "Enter or leave plan mode", input: { hint: "[off|message]" } },
     ]);
-    expect(formatForWeChat(help)).toBe(help.trim());
+    expect(formatForDingTalk(help)).toBe(help.trim());
     for (const entry of catalog.commands) {
       const block = helpTopicBlock(entry.command)!;
-      expect(formatForWeChat(block), `${entry.command} block`).toBe(block.trim());
+      expect(formatForDingTalk(block), `${entry.command} block`).toBe(block.trim());
     }
   });
 
@@ -461,7 +461,7 @@ describe("settings panel wiring for the help sheet", () => {
   });
 
   it("remembers the open state across reloads", () => {
-    expect(client).toContain('"dsh-wechat/help-open"');
+    expect(client).toContain('"dsh-dingtalk/help-open"');
     expect(client).toContain("storeHelpOpen");
   });
 

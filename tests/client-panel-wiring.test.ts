@@ -152,7 +152,7 @@ describe("settings panel ↔ host config wiring", () => {
   // form init renders empty, and one missing from the save payload sends
   // nothing while the panel still reports success.
   it.each([
-    "sendWechatRateLimitPerMinute",
+    "sendRateLimitPerMinute",
     "allowedUsers",
     // Hardening wave: the merge parameters and the outgoing-file size cap.
     "mergeSilenceMs",
@@ -172,15 +172,15 @@ describe("settings panel ↔ host config wiring", () => {
   );
 
   it("accepts both the numeric limit and the allowlist through the store", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-panel-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-panel-"));
     try {
       const store = new ConfigStore(dir);
-      expect(store.update({ sendWechatRateLimitPerMinute: 5 }).sendWechatRateLimitPerMinute).toBe(5);
+      expect(store.update({ sendRateLimitPerMinute: 5 }).sendRateLimitPerMinute).toBe(5);
       expect(store.update({ allowedUsers: ["wxid_a", "wxid_b"] }).allowedUsers).toEqual(["wxid_a", "wxid_b"]);
       // 0 is meaningful (= unlimited), so it must NOT be rejected as falsy.
-      expect(store.update({ sendWechatRateLimitPerMinute: 0 }).sendWechatRateLimitPerMinute).toBe(0);
+      expect(store.update({ sendRateLimitPerMinute: 0 }).sendRateLimitPerMinute).toBe(0);
       // Junk is refused rather than persisted.
-      expect(store.update({ sendWechatRateLimitPerMinute: -1 }).sendWechatRateLimitPerMinute).toBe(0);
+      expect(store.update({ sendRateLimitPerMinute: -1 }).sendRateLimitPerMinute).toBe(0);
       expect(store.update({ allowedUsers: ["ok", 7] as never }).allowedUsers).toEqual(["wxid_a", "wxid_b"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -190,8 +190,8 @@ describe("settings panel ↔ host config wiring", () => {
   it("a plain boolean round-trips through the store the panel posts to", () => {
     // The store's boolean guard is an explicit allow-list; a key missing from
     // it accepts junk silently instead of rejecting it. Uses a throwaway
-    // storage dir — NEVER the real `~/.dsh-wechat`.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wechat-panel-"));
+    // storage dir — NEVER the real `~/.dsh-dingtalk`.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-panel-"));
     try {
       const store = new ConfigStore(dir);
       expect(store.update({ mergeEnabled: true }).mergeEnabled).toBe(true);
@@ -354,7 +354,7 @@ describe("settings panel grouping", () => {
   });
 
   it("remembers which groups are expanded, without requiring storage", () => {
-    expect(client).toContain('"dsh-wechat/settings-open"');
+    expect(client).toContain('"dsh-dingtalk/settings-open"');
     // Private mode / quota must degrade to "toggles but forgets", not throw.
     expect(client).toContain("window.localStorage");
     expect(client).toContain("catch (e) {");

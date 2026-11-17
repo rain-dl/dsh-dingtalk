@@ -5,11 +5,11 @@
  * new-session default lives in the DSH settings document
  * (`agent-preset-registry.selectedDefault`) — the same one the GUI settings
  * page edits and `/preset default` writes. Nothing about a preset is a
- * per-WeChat-user preference, so nothing about it belongs in this file.
+ * per-DingTalk-user preference, so nothing about it belongs in this file.
  *
- * Mirrors the reference project's UserState (wechat-opencode) but keeps
- * ONLY what the DSH bridge needs. Persisted to `~/.dsh-wechat/state.json`
- * so restarts restore the WeChat user → DSH session mapping.
+ * Mirrors the reference project's UserState (dsh-wechat) but keeps
+ * ONLY what the DSH bridge needs. Persisted to `~/.dsh-dingtalk/state.json`
+ * so restarts restore the DingTalk user → DSH session mapping.
  */
 
 import fs from "node:fs";
@@ -17,7 +17,7 @@ import path from "node:path";
 import { ensurePrivateDir, writePrivateFile } from "./utils/secure-fs.js";
 
 export interface UserState {
-  /** The WeChat user id this state belongs to. */
+  /** The DingTalk user id this state belongs to. */
   userId: string;
   /** Bound DSH session id. */
   sessionId: string;
@@ -39,9 +39,17 @@ export interface UserState {
   crossSessionNotify?: "inherit" | "on" | "off";
   /** Sessions this user has ever been bound to — used for cross-session recipient resolution. */
   watchedSessions?: string[];
+  /**
+   * Wall-clock time of the last inbound message from this user (ms).
+   *
+   * Persisted so the settings page can show "最近收到消息" across restarts: an
+   * in-memory counter resets on every restart and makes a healthy channel look
+   * dead until the next message arrives.
+   */
+  lastInboundAt?: number;
 }
 
-/** One globally ordered outbound queue for the bridge's single WeChat peer. */
+/** One globally ordered outbound queue for the bridge's single DingTalk peer. */
 export type OutboundMessage =
   | { kind: "text"; text: string }
   | { kind: "file"; filePath: string; fileName: string };
@@ -70,7 +78,6 @@ export const MAX_OUTBOUND_QUEUE_HARD = MAX_OUTBOUND_QUEUE * 4;
 export interface OutboundState {
   version: 1;
   peerUserId: string;
-  messageCount: number;
   queue: OutboundMessage[];
 }
 
@@ -82,12 +89,9 @@ export interface BridgeStateFile {
 
 function normalizeOutbound(value: unknown): OutboundState | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const raw = value as { version?: unknown; peerUserId?: unknown; messageCount?: unknown; queue?: unknown };
+  const raw = value as { version?: unknown; peerUserId?: unknown; queue?: unknown };
   if (raw.version !== 1 || typeof raw.peerUserId !== "string" || !raw.peerUserId) return undefined;
 
-  const count = typeof raw.messageCount === "number" && Number.isFinite(raw.messageCount)
-    ? Math.max(0, Math.min(10, Math.floor(raw.messageCount)))
-    : 0;
   const queue: OutboundMessage[] = [];
   if (Array.isArray(raw.queue)) {
     for (const item of raw.queue) {
@@ -108,7 +112,6 @@ function normalizeOutbound(value: unknown): OutboundState | undefined {
   return {
     version: 1,
     peerUserId: raw.peerUserId,
-    messageCount: count,
     // The reload cap MUST match the runtime hard ceiling, not the soft cap:
     // the runtime queue legally holds up to `MAX_OUTBOUND_QUEUE_HARD` (400)
     // entries, so keeping only the last 100 here silently discarded items
@@ -159,7 +162,7 @@ export class StateStore {
     const tempPath = `${this.filePath}.tmp-${process.pid}`;
     try {
       // 0o600 on both the temp file and the renamed target: the state file
-      // carries the WeChat↔session mapping and the queued outbound bodies.
+      // carries the DingTalk↔session mapping and the queued outbound bodies.
       writePrivateFile(tempPath, JSON.stringify(this.state, null, 2));
       fs.renameSync(tempPath, this.filePath);
     } catch (err) {
@@ -261,7 +264,7 @@ export class StateStore {
   }
 
   /**
-   * Drop every persisted WeChat user. Logout / re-login must not keep the
+   * Drop every persisted DingTalk user. Logout / re-login must not keep the
    * previous single-user peer, or a newly scanned account is ignored.
    */
   clearUsers(): void {

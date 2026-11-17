@@ -1,21 +1,22 @@
 /**
- * dsh-wechat client half — Settings → WeChat page.
+ * dsh-dingtalk client half — Settings → DingTalk page.
  *
  * Authored directly in the DSH client module format (window.__ModuleLoader__),
  * the same delivery shape as dsh-mcp-manager's prebuilt client bundle: the
- * host-side client-modules service serves this file at /plugins/dsh-wechat/
+ * host-side client-modules service serves this file at /plugins/dsh-dingtalk/
  * client.js and the browser kernel loads it. Communicates with the host
- * through the plugin's own HTTP API (/wechat/api/*) registered on the GUI
+ * through the plugin's own HTTP API (/dingtalk/api/*) registered on the GUI
  * webserver — no @deepseek-ai imports at runtime.
  *
- * Layout: one status card (login state, QR, session actions) followed by
- * collapsible groups. A group owns the fields that belong together — the
- * 打字合并 switch and its three window parameters share one group — so the
- * page shows six one-line summaries instead of fifteen controls at once.
- * Collapse state is per-browser (localStorage), never persisted host-side.
+ * Layout: one status card (connection state, AppKey/AppSecret credentials,
+ * reconnect/logout actions) followed by collapsible groups. A group owns the
+ * fields that belong together — the 打字合并 switch and its three window
+ * parameters share one group — so the page shows six one-line summaries
+ * instead of fifteen controls at once. Collapse state is per-browser
+ * (localStorage), never persisted host-side.
  */
 window.__ModuleLoader__.load({
-	id: "dsh-wechat",
+	id: "dsh-dingtalk",
 	factory: (require) => {
 		var module = { exports: {} };
 		var exports = module.exports;
@@ -26,9 +27,9 @@ window.__ModuleLoader__.load({
 		const inject = ["slots"];
 
 		/** localStorage key holding the set of expanded group ids. */
-		const OPEN_KEY = "dsh-wechat/settings-open";
+		const OPEN_KEY = "dsh-dingtalk/settings-open";
 		/** localStorage key holding whether the 指令帮助 sheet was left open. */
-		const HELP_OPEN_KEY = "dsh-wechat/help-open";
+		const HELP_OPEN_KEY = "dsh-dingtalk/help-open";
 
 		const css = `
 .wx_section{display:flex;flex-direction:column;gap:16px;padding:0 24px 24px}
@@ -49,7 +50,6 @@ window.__ModuleLoader__.load({
 .wx_err{color:#c62828;font-size:12px}
 .wx_ok{color:#2e7d32;font-size:12px}
 .wx_dirty{font-size:12px;color:#ed6c02}
-.wx_qr img{width:200px;height:200px;border:1px solid #eee;border-radius:8px}
 .wx_form{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .wx_form label{display:flex;flex-direction:column;gap:4px;font-size:12px}
 .wx_form input,.wx_form textarea{font:inherit;font-size:13px;padding:6px 8px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;width:100%;box-sizing:border-box}
@@ -148,22 +148,39 @@ window.__ModuleLoader__.load({
 .wx_cmd_copied{font-size:11px;color:#2e7d32}
 @media (max-width:560px){.wx_form{grid-template-columns:1fr}.wx_toggles{grid-template-columns:1fr}.wx_setting_row{align-items:flex-start;flex-direction:column;gap:8px}.wx_select{align-self:flex-start}}`;
 		if (typeof document !== "undefined") {
-			let tag = document.querySelector("style[data-plugin-css=\"dsh-wechat/section\"]");
+			let tag = document.querySelector("style[data-plugin-css=\"dsh-dingtalk/section\"]");
 			if (tag === null) {
 				tag = document.createElement("style");
-				tag.dataset.plugin = "dsh-wechat";
-				tag.dataset.pluginCss = "dsh-wechat/section";
+				tag.dataset.plugin = "dsh-dingtalk";
+				tag.dataset.pluginCss = "dsh-dingtalk/section";
 				document.head.appendChild(tag);
 			}
 			tag.textContent = css;
 		}
 
+		/** Connection phases reported by the host (`bridge.getStatus().phase`). */
 		const PHASE_LABEL = {
-			idle: "未登录",
-			"waiting-qr": "等待扫码",
-			scaned: "已扫码，待确认",
-			"logged-in": "已登录",
-			failed: "登录失败",
+			idle: "未连接",
+			"waiting-credentials": "未配置凭据",
+			connecting: "正在连接",
+			connected: "已连接",
+			failed: "连接失败",
+		};
+
+		/** `StreamStatus.state` of the DingTalk Stream long connection. */
+		const STREAM_LABEL = {
+			idle: "空闲",
+			connecting: "连接中",
+			connected: "已连接",
+			reconnecting: "重连中",
+			stopped: "已停止",
+			failed: "失败",
+		};
+
+		/** Where the effective credentials came from. */
+		const SOURCE_LABEL = {
+			file: "本机凭据文件",
+			env: "环境变量",
 		};
 
 		/** Read one JSON value from localStorage. Storage failures are non-fatal. */
@@ -396,7 +413,7 @@ window.__ModuleLoader__.load({
 		/**
 		 * The 指令帮助 sheet.
 		 *
-		 * Renders the host's plain-language catalog (`/wechat/api/help` →
+		 * Renders the host's plain-language catalog (`/dingtalk/api/help` →
 		 * `catalog`) grouped by what the user is trying to do. The old
 		 * behaviour — dumping `formatHelp()`'s grammar table — stays as the
 		 * fallback for a host that predates the catalog.
@@ -591,23 +608,42 @@ window.__ModuleLoader__.load({
 		}
 
 		function api(path, options) {
-			return fetch("/wechat/api" + path, {
+			return fetch("/dingtalk/api" + path, {
 				headers: { "Content-Type": "application/json" },
 				...options,
 			}).then(async (resp) => ({ ok: resp.ok, status: resp.status, body: await resp.json().catch(() => ({})) }));
 		}
 
 		/**
-		 * The exact body posted to `/wechat/api/config`.
+		 * The exact body posted to `/dingtalk/api/config`.
 		 *
 		 * Kept as one pure function of `form` for two reasons: the dirty
 		 * marker has to compare like-for-like with what Save would send, and
 		 * a field that is missing here silently saves nothing while the panel
 		 * still reports success (see tests/client-panel-wiring.test.ts).
 		 */
+		/**
+		 * Credential form state from one `/dingtalk/api/status` body (also used
+		 * for the `/dingtalk/api/credentials` reply, which carries `credentials`).
+		 *
+		 * The AppSecret is never echoed by the host, so the field is always
+		 * empty: an empty box means "keep the stored secret".
+		 */
+		function credentialsOf(body) {
+			const saved = (body && body.credentials) || {};
+			return {
+				clientId: saved.clientId ?? (body && body.clientId) ?? "",
+				clientSecret: "",
+				robotCode: saved.robotCode ?? (body && body.robotCode) ?? "",
+				cardTemplateId: saved.cardTemplateId ?? "",
+			};
+		}
 		function payloadOf(form) {
 			return {
 				cwd: form.cwd.trim(),
+				// One streaming AI card per turn; off falls back to plain
+				// text messages, which is also the card-API fallback.
+				cardStreaming: !!form.cardStreaming,
 				cardTimeoutMs: Number(form.cardTimeoutMs) || undefined,
 				crossSessionNotify: !!form.crossSessionNotify,
 				notifyTaskEvents: !!form.notifyTaskEvents,
@@ -631,9 +667,9 @@ window.__ModuleLoader__.load({
 				// "unlimited") — `Number("")` is 0, so the blank
 				// case is mapped to undefined and the stored value
 				// is left alone.
-				sendWechatRateLimitPerMinute: form.sendWechatRateLimitPerMinute.trim() === ""
+				sendRateLimitPerMinute: form.sendRateLimitPerMinute.trim() === ""
 					? undefined
-					: Number(form.sendWechatRateLimitPerMinute),
+					: Number(form.sendRateLimitPerMinute),
 				allowedUsers: form.allowedUsers
 					.split(/[\n,]+/)
 					.map((entry) => entry.trim())
@@ -694,12 +730,16 @@ window.__ModuleLoader__.load({
 			return ids.length === 0 ? "白名单 不限" : `白名单 ${ids.length} 个`;
 		}
 
-		function WechatSection() {
+		function DingtalkSection() {
 			const [status, setStatus] = react.useState(null);
 			const [busy, setBusy] = react.useState("");
 			const [msg, setMsg] = react.useState({ kind: "", text: "" });
 			// Editable form state (initialized from status.config).
 			const [form, setForm] = react.useState(null);
+			// AppKey / RobotCode / card template as typed. The AppSecret is
+			// write-only: the host never sends it back, so this field always
+			// starts empty and an empty box means "keep the stored secret".
+			const [cred, setCred] = react.useState(null);
 			const [openGroups, setOpenGroups] = react.useState(loadOpenGroups);
 			const [helpOpen, setHelpOpen] = react.useState(loadHelpOpen);
 			// `helpText` is the verbatim `/help` reply (the fallback panel);
@@ -718,15 +758,18 @@ window.__ModuleLoader__.load({
 				api("/status").then((r) => {
 					if (!r.ok) return;
 					setStatus(r.body);
+					// Credentials fill once too; polling never overwrites what the user typed.
+					setCred((prev) => prev ?? credentialsOf(r.body));
 					// Fill the form once — only when first entering the page.
 					// Polling below only ever calls setStatus; user edits stay
 					// locally until Save, and are only re-synced when the user
-					// refreshes the page or after a successful save/relogin/
+					// refreshes the page or after a successful save/reconnect/
 					// logout (which all call refresh() explicitly).
 					// The work-steps mode is global (config.json) and this
 					// client always reads the single new key.
 					setForm((prev) => prev ?? {
 						cwd: r.body.config?.cwd ?? "",
+						cardStreaming: r.body.config?.cardStreaming !== false,
 						cardTimeoutMs: String(r.body.config?.cardTimeoutMs ?? ""),
 						crossSessionNotify: !!r.body.config?.crossSessionNotify,
 						notifyTaskEvents: !!r.body.config?.notifyTaskEvents,
@@ -745,7 +788,7 @@ window.__ModuleLoader__.load({
 						allowRemotePermissionEscalation: !!r.body.config?.allowRemotePermissionEscalation,
 						allowAnyFilePath: !!r.body.config?.allowAnyFilePath,
 						maxOutgoingFileBytes: String(r.body.config?.maxOutgoingFileBytes ?? ""),
-						sendWechatRateLimitPerMinute: String(r.body.config?.sendWechatRateLimitPerMinute ?? ""),
+						sendRateLimitPerMinute: String(r.body.config?.sendRateLimitPerMinute ?? ""),
 						allowedUsers: (r.body.config?.allowedUsers ?? []).join("\n"),
 						statusMode: r.body.config?.statusMode === "full" ? "full" : "brief",
 					});
@@ -764,35 +807,35 @@ window.__ModuleLoader__.load({
 				}
 			}, [form]);
 
-			// Poll /status while the login flow is in flight. The host's
-			// `/relogin` resets phase to `idle` synchronously and then fires
-			// the async QR generation — a single refresh right after the
-			// action returns still sees `idle` and the QR never appears
-			// until the user manually refreshes. Same after a successful
-			// scan: phase transitions `waiting-qr → scaned → logged-in`
-			// happen on the host without any in-flight action the client
-			// can wait on. Polling at 2s while in any non-terminal phase
-			// (`idle` / `waiting-qr` / `scaned` / `failed`) keeps the
-			// section in sync; the interval stops automatically once the
-			// user reaches `logged-in` (the only true terminal state for
-			// the login flow — `failed` is kept in the poll set so a
-			// retried relogin picks up the next phase change).
+			// Poll /status so the page tracks a connection it does not drive: the
+			// DingTalk Stream long connection drops and reconnects on its own, so the
+			// panel has to follow `phase`, `stream.state` and `stream.lastError`
+			// without a manual reload. There is no terminal phase any more (a QR scan
+			// used to end the flow), so the poll simply runs while the panel is open.
 			react.useEffect(() => {
-				const phase = status?.phase;
-				if (phase === "logged-in") return undefined;
 				const id = setInterval(() => {
 					refresh();
-				}, 2000);
+				}, 3000);
 				return () => clearInterval(id);
-			}, [status?.phase, refresh]);
+			}, [refresh]);
 
+			/**
+			 * POST one action endpoint and report its `message`.
+			 *
+			 * `next` receives the reply body on success; the credential form uses it
+			 * to resync from the host, which is the only side that knows what is
+			 * actually stored (the secret is never echoed back).
+			 */
 			const run = async (action, next) => {
 				setBusy(action);
 				setMsg({ kind: "", text: "" });
 				try {
 					const r = await api(action, { method: "POST" });
 					setMsg(r.ok ? { kind: "ok", text: r.body.message || "完成" } : { kind: "err", text: r.body.message || `失败 (HTTP ${r.status})` });
-					if (r.ok) refresh();
+					if (r.ok) {
+						if (next) next(r.body);
+						refresh();
+					}
 				} catch (e) {
 					setMsg({ kind: "err", text: String(e) });
 				}
@@ -822,6 +865,43 @@ window.__ModuleLoader__.load({
 				setBusy("");
 			};
 
+			/**
+			 * POST the credential form to `/dingtalk/api/credentials`.
+			 *
+			 * The AppSecret is sent only when the user typed one: an empty box keeps
+			 * the stored secret, which is what makes re-saving the AppKey or the
+			 * RobotCode possible without ever re-entering it.
+			 */
+			const saveCredentials = async () => {
+				if (!cred) return;
+				const clientId = cred.clientId.trim();
+				if (!clientId) {
+					setMsg({ kind: "err", text: "请填写 AppKey（钉钉应用的 Client ID）" });
+					return;
+				}
+				setBusy("credentials");
+				setMsg({ kind: "", text: "" });
+				try {
+					const r = await api("/credentials", {
+						method: "POST",
+						body: JSON.stringify({
+							clientId,
+							clientSecret: cred.clientSecret,
+							robotCode: cred.robotCode.trim(),
+							cardTemplateId: cred.cardTemplateId.trim(),
+						}),
+					});
+					setMsg(r.ok ? { kind: "ok", text: r.body.message || "凭据已保存，正在连接钉钉" } : { kind: "err", text: r.body.message || `保存失败 (HTTP ${r.status})` });
+					// The host's view wins: a cleared secret stays cleared, and an empty
+					// RobotCode comes back as the effective default.
+					setCred(credentialsOf(r.body));
+					refresh();
+				} catch (e) {
+					setMsg({ kind: "err", text: String(e) });
+				}
+				setBusy("");
+			};
+
 			const toggleGroup = (id) => {
 				setOpenGroups((prev) => {
 					const next = { ...prev, [id]: !prev[id] };
@@ -831,9 +911,24 @@ window.__ModuleLoader__.load({
 			};
 
 			const phase = status?.phase ?? "idle";
-			const badgeClass = phase === "logged-in" ? "ok" : phase === "failed" ? "err" : "wait";
+			// `connected` is the only green state; a missing credential pair and a
+			// rejected handshake are both actionable, everything else is settling.
+			const badgeClass = phase === "connected" ? "ok" : phase === "failed" || phase === "waiting-credentials" ? "err" : "wait";
+			const stream = status?.stream ?? null;
+			const creds = status?.credentials ?? {};
+			// Both are non-secret projections; the AppSecret is never sent back.
+			const shownClientId = status?.clientId || creds.clientId || (cred ? cred.clientId : "");
+			const shownRobotCode = status?.robotCode || creds.robotCode || (cred ? cred.robotCode : "");
+			const lastError = stream?.lastError || status?.error || "";
+
+			/** One "label: value" line of the connection detail block. */
+			const metaRow = (label, value) => createElement("div", { className: "wx_row" },
+				createElement("span", { className: "wx_meta", style: { minWidth: "88px" } }, label),
+				createElement("span", { className: "wx_meta" }, value),
+			);
 			const set = (key) => (e) => setForm({ ...form, [key]: e.target.value });
 			const isOpen = (id) => !!openGroups[id];
+			const setCredField = (key) => (e) => setCred({ ...cred, [key]: e.target.value });
 			const dirty = !!form && baselineRef.current !== null && JSON.stringify(payloadOf(form)) !== baselineRef.current;
 
 			/**
@@ -885,7 +980,7 @@ window.__ModuleLoader__.load({
 					: "已关闭 · 每条消息各自一轮")
 				: "";
 			const deliverySummary = form
-				? `工作步骤 ${workStepsLabel(form.workSteps)} · 决策推送 ${onOff(form.crossSessionNotify)} · 任务提醒 ${onOff(form.notifyTaskEvents)}${form.notifyTaskEvents ? `（${form.notifyTaskFullReply ? "全文" : "摘要"}）` : ""} · 状态 ${form.statusMode === "full" ? "详细" : "简洁"}`
+				? `卡片 ${onOff(form.cardStreaming)} · 工作步骤 ${workStepsLabel(form.workSteps)} · 决策推送 ${onOff(form.crossSessionNotify)} · 任务提醒 ${onOff(form.notifyTaskEvents)}${form.notifyTaskEvents ? `（${form.notifyTaskFullReply ? "全文" : "摘要"}）` : ""} · 状态 ${form.statusMode === "full" ? "详细" : "简洁"}`
 				: "";
 			const mediaSummary = form
 				? (form.mediaMergeEnabled
@@ -893,7 +988,7 @@ window.__ModuleLoader__.load({
 					: `合并 关 · 附件各自一轮 · ${form.mediaAtRefEnabled ? "@引用" : "路径"}`)
 				: "";
 			const connectionSummary = form
-				? `${form.cwd || "未设置目录"} · 卡片 ${minutes(form.cardTimeoutMs)} · 限流 ${form.sendWechatRateLimitPerMinute || "不限"}/分 · ${allowlistSummary(form.allowedUsers)}`
+				? `${form.cwd || "未设置目录"} · 卡片 ${minutes(form.cardTimeoutMs)} · 限流 ${form.sendRateLimitPerMinute || "不限"}/分 · ${allowlistSummary(form.allowedUsers)}`
 				: "";
 			const promptSummary = form
 				? (form.surfacePromptEnabled ? `已开启 · ${form.surfacePrompt.trim().length} 字` : "已关闭 · 不注入")
@@ -932,18 +1027,18 @@ window.__ModuleLoader__.load({
 
 			return createElement("div", { className: "wx_section" },
 				createElement("div", { className: "wx_card" },
-					// ── Status block: login state, QR, session actions ──
+					// ── Status block: connection state and long-connection health ──
 					createElement("div", { className: "wx_row" },
-						createElement("span", { className: "wx_title" }, "WeChat"),
+						createElement("span", { className: "wx_title" }, "钉钉"),
 						createElement("span", { className: `wx_badge ${badgeClass}` }, PHASE_LABEL[phase] ?? phase),
-						status?.monitorRunning ? createElement("span", { className: "wx_meta" }, "监控运行中") : createElement("span", { className: "wx_meta" }, "监控未运行"),
+						createElement("span", { className: "wx_meta" }, stream ? `长连接 ${STREAM_LABEL[stream.state] ?? stream.state}` : "长连接未启动"),
 						createElement("div", { className: "wx_actions" },
 							createElement("button", {
 								type: "button",
 								className: "wx_help_btn" + (helpOpen ? " open" : ""),
 								onClick: toggleHelp,
 								"aria-expanded": helpOpen,
-								title: "查看全部微信指令和说明",
+								title: "查看全部钉钉指令和说明",
 							},
 								createElement("span", { className: "wx_help_btn_icon", "aria-hidden": "true" }, "?"),
 								helpOpen ? "收起指令" : "指令帮助",
@@ -951,21 +1046,62 @@ window.__ModuleLoader__.load({
 						),
 					),
 					helpOpen ? renderHelp() : null,
-					status?.botId ? createElement("div", { className: "wx_meta" }, `Bot: ${status.botId}`) : null,
-					status?.userCount ? createElement("div", { className: "wx_meta" }, `已绑定微信用户: ${status.userCount}`) : null,
-					status?.error ? createElement("div", { className: "wx_err" }, status.error) : null,
-					phase === "waiting-qr" || phase === "scaned"
-						? createElement("div", { className: "wx_qr" },
-							status?.qrUrl
-								? createElement("img", { src: "/wechat/api/qr-image?v=" + encodeURIComponent(status.qrUrl), alt: "扫码登录二维码" })
-								: createElement("div", { className: "wx_meta" }, "正在获取二维码…"),
-							createElement("div", { className: "wx_meta" }, "用微信扫描二维码，确认后自动登录"),
-						)
-						: null,
+					createElement("div", { className: "wx_sub" },
+						metaRow("AppKey", shownClientId || "未配置"),
+						metaRow("RobotCode", shownRobotCode || "跟随 AppKey"),
+						metaRow("AppSecret", creds.secretSet ? "已保存（不回显）" : "未保存"),
+						metaRow("凭据来源", SOURCE_LABEL[status?.credentialsSource] ?? "未配置"),
+						metaRow("长连接", stream
+							? `${STREAM_LABEL[stream.state] ?? stream.state} · 回调 ${stream.messagesReceived ?? 0} 条 · 已重连 ${stream.reconnectAttempts ?? 0} 次`
+							: "未启动"),
+						...(status?.lastInboundAt
+							? [metaRow("最近收到消息", new Date(status.lastInboundAt).toLocaleString())]
+							: [metaRow("最近收到消息", "尚未收到过")]),
+						...(stream && (stream.messagesReceived ?? 0) === 0
+							? [metaRow("本次连接", "重启后计数从 0 开始，发一条消息即可验证")]
+							: []),
+						metaRow("已绑定用户", status?.userCount ? `${status.userCount} 位（单用户绑定）` : "暂无，等对方先发一条消息"),
+						status?.hint ? createElement("div", { className: "wx_row" },
+							createElement("span", { className: "wx_meta", style: { minWidth: "88px" } }, "排障提示"),
+							createElement("span", { className: "wx_err" }, status.hint),
+						) : null,
+						lastError ? createElement("div", { className: "wx_row" },
+							createElement("span", { className: "wx_meta", style: { minWidth: "88px" } }, "最近错误"),
+							createElement("span", { className: "wx_err" }, lastError),
+						) : null,
+						status?.debugLog ? createElement("div", { className: "wx_row" },
+							createElement("span", { className: "wx_meta", style: { minWidth: "88px" } }, "诊断日志"),
+							createElement("span", { className: "wx_meta" }, status.debugLog),
+						) : null,
+					),
+					// ── Credentials: AppKey / AppSecret / RobotCode / card template ──
+					cred ? createElement("div", { className: "wx_form" },
+						createElement("label", null,
+							createElement("span", { className: "wx_field_label" }, "AppKey",
+								createElement("code", { className: "wx_key" }, "clientId"),
+								createElement(HelpTip, { text: "钉钉开发者后台 → 应用 → 凭证与基础信息里的 Client ID（AppKey）。改完点「保存并连接」立即生效。" })),
+							createElement("input", { value: cred.clientId, onChange: setCredField("clientId"), placeholder: "dingxxxxxxxxxxxxxxxx", autoComplete: "off" })),
+						createElement("label", null,
+							createElement("span", { className: "wx_field_label" }, "AppSecret",
+								createElement("code", { className: "wx_key" }, "clientSecret"),
+								createElement(HelpTip, { text: "同一个页面的 Client Secret（AppSecret）。出于安全考虑页面永不回显它：留空 = 保留已保存的 Secret，只有更换应用时才需要重新填写。" })),
+							createElement("input", { type: "password", value: cred.clientSecret, onChange: setCredField("clientSecret"), placeholder: creds.secretSet ? "留空表示保留已保存的 Secret" : "尚未保存，请填写 AppSecret", autoComplete: "new-password" })),
+						createElement("label", null,
+							createElement("span", { className: "wx_field_label" }, "RobotCode",
+								createElement("code", { className: "wx_key" }, "robotCode"),
+								createElement(HelpTip, { text: "机器人对应的 RobotCode，在机器人配置页可见。多数应用里它与 AppKey 相同，留空即默认使用 AppKey。" })),
+							createElement("input", { value: cred.robotCode, onChange: setCredField("robotCode"), placeholder: "留空默认等于 AppKey", autoComplete: "off" })),
+						createElement("label", null,
+							createElement("span", { className: "wx_field_label" }, "AI 卡片模板 ID",
+								createElement("code", { className: "wx_key" }, "cardTemplateId"),
+								createElement(HelpTip, { text: "留空使用内置默认模板。要自定义样式就在钉钉开发者后台新建卡片模板，把模板 ID 填到这里；模板变量需与本插件写入的一致。" })),
+							createElement("input", { value: cred.cardTemplateId, onChange: setCredField("cardTemplateId"), placeholder: "留空使用内置模板", autoComplete: "off" })),
+					) : null,
 					createElement("div", { className: "wx_row" },
-						createElement("button", { className: "wx_btn", onClick: () => run("/relogin"), disabled: busy !== "" }, busy === "/relogin" ? "…" : "重新扫码"),
-						createElement("button", { className: "wx_btn danger", onClick: () => { if (confirm("确定退出微信登录？")) run("/logout"); }, disabled: busy !== "" }, busy === "/logout" ? "…" : "退出登录"),
-						createElement("span", { className: "wx_meta" }, "新安装或者更新本插件后，建议重启DSH再使用"),
+						createElement("button", { className: "wx_btn primary", onClick: saveCredentials, disabled: busy !== "" || !cred }, busy === "credentials" ? "…" : "保存并连接"),
+						createElement("button", { className: "wx_btn", onClick: () => run("/reconnect"), disabled: busy !== "" }, busy === "/reconnect" ? "…" : "重新连接"),
+						createElement("button", { className: "wx_btn danger", onClick: () => { if (confirm("确定清除钉钉凭据？清除后长连接会断开，需要重新填写 AppKey 与 AppSecret 才能恢复。")) run("/logout", () => setCred(credentialsOf({}))); }, disabled: busy !== "" }, busy === "/logout" ? "…" : "清除凭据"),
+						createElement("span", { className: "wx_meta" }, "新安装或更新本插件后，建议重启 DSH 再使用"),
 					),
 
 					createElement("div", { className: "wx_divider" }),
@@ -976,7 +1112,7 @@ window.__ModuleLoader__.load({
 							id: "connection",
 							title: "连接与默认行为",
 							summary: connectionSummary,
-							desc: "这里决定：新会话在哪个文件夹干活、等你点确认的卡片放多久、它主动给你发消息一天能发多少条，以及谁能用微信指挥它。",
+							desc: "这里决定：新会话在哪个文件夹干活、等你点确认的卡片放多久、它主动给你发消息一天能发多少条，以及谁能用钉钉指挥它。",
 							open: isOpen("connection"),
 							onToggle: toggleGroup,
 						},
@@ -984,7 +1120,7 @@ window.__ModuleLoader__.load({
 								createElement("label", { className: "wide" },
 									createElement("span", { className: "wx_field_label" }, "工作目录",
 										createElement("code", { className: "wx_key" }, "cwd"),
-										createElement(HelpTip, { text: "微信里新开的会话，默认在哪个文件夹干活。已经用 /workspace 或 /session switch 切过项目的不受影响，仍用你切的。" })),
+										createElement(HelpTip, { text: "钉钉里新开的会话，默认在哪个文件夹干活。已经用 /workspace 或 /session switch 切过项目的不受影响，仍用你切的。" })),
 									createElement("input", { value: form.cwd, onChange: set("cwd"), placeholder: "F:\\work" })),
 								createElement("label", null,
 									createElement("span", { className: "wx_field_label" }, "卡片超时",
@@ -993,13 +1129,13 @@ window.__ModuleLoader__.load({
 									createElement("input", { value: form.cardTimeoutMs, onChange: set("cardTimeoutMs"), placeholder: "1800000", inputMode: "numeric" })),
 								createElement("label", null,
 									createElement("span", { className: "wx_field_label" }, "推送限流",
-										createElement("code", { className: "wx_key" }, "sendWechatRateLimitPerMinute"),
-										createElement(HelpTip, { text: "它主动给你发消息（send_wechat 工具）每分钟最多几条，默认 10，填 0 = 不限。超了就当场失败并告诉它别刷屏，而不是继续轰炸你。留空 = 保持原来的值。" })),
-									createElement("input", { value: form.sendWechatRateLimitPerMinute, onChange: set("sendWechatRateLimitPerMinute"), placeholder: "10", inputMode: "numeric" })),
+										createElement("code", { className: "wx_key" }, "sendRateLimitPerMinute"),
+										createElement(HelpTip, { text: "它主动给你发消息（send_dingtalk 工具）每分钟最多几条，默认 10，填 0 = 不限。超了就当场失败并告诉它别刷屏，而不是继续轰炸你。留空 = 保持原来的值。" })),
+									createElement("input", { value: form.sendRateLimitPerMinute, onChange: set("sendRateLimitPerMinute"), placeholder: "10", inputMode: "numeric" })),
 								createElement("label", { className: "wide" },
 									createElement("span", { className: "wx_field_label" }, "入站白名单",
 										createElement("code", { className: "wx_key" }, "allowedUsers"),
-										createElement(HelpTip, { text: "只允许这些人用微信指挥你的 AI，一行一个微信号（用逗号分开也行）。留空 = 谁先给它发消息谁绑定。填了之后，名单外的人发什么都被忽略，也不回复。自己的微信号可以发 /status 看。" })),
+										createElement(HelpTip, { text: "只允许这些人用钉钉指挥你的 AI，一行一个钉钉用户 ID（staffId，用逗号分开也行）。留空 = 谁先给它发消息谁绑定。填了之后，名单外的人发什么都被忽略，也不回复。自己的用户 ID 可以发 /status 看。" })),
 									createElement("textarea", { value: form.allowedUsers, onChange: set("allowedUsers"), placeholder: "（留空 = 不限制）" })),
 							),
 						),
@@ -1011,10 +1147,14 @@ window.__ModuleLoader__.load({
 							open: isOpen("delivery"),
 							onToggle: toggleGroup,
 						},
+							createElement("label", { className: "wx_check" },
+								createElement("input", { type: "checkbox", checked: !!form?.cardStreaming, onChange: (e) => setForm({ ...form, cardStreaming: e.target.checked }) }),
+								createElement("span", null, "用 AI 卡片承载回答"),
+								createElement(HelpTip, { text: "开（默认）：每轮对话建一张卡片，工作步骤和最终回复在同一张卡里流式更新，长任务不会刷出一屏消息。关：回退为逐条文本消息发送，长回答会按长度拆成多条，也是卡片接口不可用时的兜底。" })),
 							createElement("div", { className: "wx_setting_row" },
 								createElement("div", { className: "wx_setting_text" },
 									createElement("div", { className: "wx_setting_title" }, "工作步骤展示",
-										createElement(HelpTip, { text: "极简：整条任务停下后只发一条最终结论，中间过程不推送；简洁：每轮只发最后一段回复；标准：思考与工具调用合并为「执行过程」，正文独立发送。极简会等任务停手 45 秒后交付，最长 10 分钟一定发一次；等不及发 /flush 立即取回。权限卡、提问卡、报错在任何模式都会立刻推送。微信端也能用 /steps 极简|简洁|标准 切换，和这里同一个值。" }))),
+										createElement(HelpTip, { text: "极简：整条任务停下后只发一条最终结论，中间过程不推送；简洁：每轮只发最后一段回复；标准：思考与工具调用合并为「执行过程」，正文独立发送。极简会等任务停手 45 秒后交付，最长 10 分钟一定发一次；等不及发 /flush 立即取回。权限卡、提问卡、报错在任何模式都会立刻推送。钉钉端也能用 /steps 极简|简洁|标准 切换，和这里同一个值。" }))),
 								createElement(WorkStepsSelect, {
 									value: form?.workSteps,
 									onChange: (value) => setForm({ ...form, workSteps: value }),
@@ -1023,7 +1163,7 @@ window.__ModuleLoader__.load({
 								createElement("label", { className: "wx_check" },
 									createElement("input", { type: "checkbox", checked: !!form?.crossSessionNotify, onChange: (e) => setForm({ ...form, crossSessionNotify: e.target.checked }) }),
 									createElement("span", null, "跨会话决策推送"),
-									createElement(HelpTip, { text: "别的会话（不是你现在聊的这个）需要你拍板的权限卡、提问卡，也整张推到微信，你可以直接回复。默认关闭。" })),
+									createElement(HelpTip, { text: "别的会话（不是你现在聊的这个）需要你拍板的权限卡、提问卡，也整张推到钉钉，你可以直接回复。默认关闭。" })),
 								// 「任务完成提醒」和它的子项占同一个网格格子：双列网格按
 								// 行填装，子项若是网格的独立子元素（哪怕 grid-column:1/-1
 								// 占满整行），也会落到下一行、视觉上跑到左列「跨会话决策
@@ -1033,12 +1173,12 @@ window.__ModuleLoader__.load({
 									createElement("label", { className: "wx_check" },
 										createElement("input", { type: "checkbox", checked: !!form?.notifyTaskEvents, onChange: (e) => setForm({ ...form, notifyTaskEvents: e.target.checked }) }),
 										createElement("span", null, "跨会话任务完成提醒"),
-										createElement(HelpTip, { text: "别的会话的任务做完或者报错了，也用微信提醒你一声。跟上面的决策推送互相独立，默认关闭。" })),
+										createElement(HelpTip, { text: "别的会话的任务做完或者报错了，也用钉钉提醒你一声。跟上面的决策推送互相独立，默认关闭。" })),
 									createElement("div", { className: "wx_dep" },
 										createElement("label", { className: "wx_check" },
 											createElement("input", { type: "checkbox", checked: !!form?.notifyTaskFullReply, onChange: (e) => setForm({ ...form, notifyTaskFullReply: e.target.checked }), disabled: !form?.notifyTaskEvents }),
 											createElement("span", null, "完整显示任务完成回复"),
-											createElement(HelpTip, { text: "默认关闭：完成提醒只带最后 80 字摘要，一眼看完，适合只要知道「做完了」的场景。打开后，提醒里带该会话这一轮回答的**全文**，不用切过去也知道结论——但长回答会占掉不少消息额度（微信一个窗口最多连发 10 条）。只在上面「跨会话任务完成提醒」打开时生效。" })))),
+											createElement(HelpTip, { text: "默认关闭：完成提醒只带最后 80 字摘要，一眼看完，适合只要知道「做完了」的场景。打开后，提醒里带该会话这一轮回答的**全文**，不用切过去也知道结论——但长回答会占掉不少消息额度（长回答会按长度拆成多条消息发出）。只在上面「跨会话任务完成提醒」打开时生效。" })))),
 							),
 							// `/status` 的详细程度：只影响末尾「会话级状态」那一段，
 							// 上面的工作区/会话/模型/权限等行两种模式完全一样。
@@ -1046,7 +1186,7 @@ window.__ModuleLoader__.load({
 							createElement("div", { className: "wx_sub" },
 								createElement("div", { className: "wx_field_label" }, "状态详细程度",
 									createElement("code", { className: "wx_key" }, "statusMode"),
-									createElement(HelpTip, { text: "微信发 /status 时，末尾「会话级状态」显示多少。选「简洁」只显示 [模式]（plan / goal 等）和 [后台任务]（这个会话还在跑的后台任务，没有就整段不出现）；选「详细」把用量、会话、其它几段也全列出来。默认简洁。上面的工作区、会话、模型、权限、各开关状态两种模式都一样。微信端也能用 /status brief|full 切换，和这里同一个值。" })),
+									createElement(HelpTip, { text: "钉钉发 /status 时，末尾「会话级状态」显示多少。选「简洁」只显示 [模式]（plan / goal 等）和 [后台任务]（这个会话还在跑的后台任务，没有就整段不出现）；选「详细」把用量、会话、其它几段也全列出来。默认简洁。上面的工作区、会话、模型、权限、各开关状态两种模式都一样。钉钉端也能用 /status brief|full 切换，和这里同一个值。" })),
 								createElement("div", { className: "wx_toggles" },
 									createElement("label", { className: "wx_check" },
 										createElement("input", { type: "radio", name: "statusMode", checked: form?.statusMode !== "full", onChange: () => setForm({ ...form, statusMode: "brief" }) }),
@@ -1071,7 +1211,7 @@ window.__ModuleLoader__.load({
 							createElement("label", { className: "wx_check" },
 								createElement("input", { type: "checkbox", checked: !!form?.mergeEnabled, onChange: (e) => setForm({ ...form, mergeEnabled: e.target.checked }) }),
 								createElement("span", null, "打字合并"),
-								createElement(HelpTip, { text: "默认关闭：每条微信消息各自跑一轮。打开后，你连着发的几条会等你停手几秒再合成一轮（一句话分几段发不用跑好几轮）。消息末尾加 `..` 表示还要接着说，加 `!!` 表示马上提交；图片和文件不参与合并。微信端也能用 /merge on|off 切换，和这里同一个值。" })),
+								createElement(HelpTip, { text: "默认关闭：每条钉钉消息各自跑一轮。打开后，你连着发的几条会等你停手几秒再合成一轮（一句话分几段发不用跑好几轮）。消息末尾加 `..` 表示还要接着说，加 `!!` 表示马上提交；图片和文件不参与合并。钉钉端也能用 /merge on|off 切换，和这里同一个值。" })),
 							createElement("div", { className: "wx_sub" },
 								form.mergeEnabled
 									? null
@@ -1111,7 +1251,7 @@ window.__ModuleLoader__.load({
 							createElement("label", { className: "wx_check" },
 								createElement("input", { type: "checkbox", checked: !!form?.mediaMergeEnabled, onChange: (e) => setForm({ ...form, mediaMergeEnabled: e.target.checked }) }),
 								createElement("span", null, "图片/文件与文字合并发送"),
-								createElement(HelpTip, { text: "默认关闭：图是图、话是话，分两轮跑，AI 先看到图再看到你的问题。打开后，没配文字的图片/文件/视频会先等一等，等你下一条文字到达时合成一轮发出去，AI 一次就同时拿到图和「图要它做什么」。图下面自带文字时照旧立刻发；语音不参与；等太久（见下面「附件等待」）就先单独发出去，不会一直挂着。微信端也能用 /media on|off 切换，和这里同一个值。" })),
+								createElement(HelpTip, { text: "默认关闭：图是图、话是话，分两轮跑，AI 先看到图再看到你的问题。打开后，没配文字的图片/文件/视频会先等一等，等你下一条文字到达时合成一轮发出去，AI 一次就同时拿到图和「图要它做什么」。图下面自带文字时照旧立刻发；语音不参与；等太久（见下面「附件等待」）就先单独发出去，不会一直挂着。钉钉端也能用 /media on|off 切换，和这里同一个值。" })),
 							createElement("div", { className: "wx_sub" },
 								form.mediaMergeEnabled
 									? null
@@ -1126,31 +1266,31 @@ window.__ModuleLoader__.load({
 								createElement("label", { className: "wx_check" },
 									createElement("input", { type: "checkbox", checked: !!form?.mediaAtRefEnabled, onChange: (e) => setForm({ ...form, mediaAtRefEnabled: e.target.checked }) }),
 									createElement("span", null, "以 @引用 方式交给 AI"),
-									createElement(HelpTip, { text: "关闭（默认）：附件写作「文件已保存到: 路径」一行普通路径，任何环境均可正常阅读。打开：写作 @路径（路径含空格时加引号），在桌面端是可点击的引用，但需要宿主挂载文件引用功能；未挂载时只会显示一行 @C:/…。两种写法都只告知 AI 文件位置，不会把文件内容写入对话，大文件同样如此。文件均先保存到本机。微信端可用 /media at|path 切换。" })),
+									createElement(HelpTip, { text: "关闭（默认）：附件写作「文件已保存到: 路径」一行普通路径，任何环境均可正常阅读。打开：写作 @路径（路径含空格时加引号），在桌面端是可点击的引用，但需要宿主挂载文件引用功能；未挂载时只会显示一行 @C:/…。两种写法都只告知 AI 文件位置，不会把文件内容写入对话，大文件同样如此。文件均先保存到本机。钉钉端可用 /media at|path 切换。" })),
 							),
 						),
 
 						createElement(Group, {
 							id: "prompt",
-							title: "微信渠道提示词",
+							title: "钉钉渠道提示词",
 							summary: promptSummary,
-							desc: "给 AI 加一句「你现在是在微信里跟人聊天」的说明，它回话会更短、更像聊天。只在微信发来的那一轮生效，在桌面端打字时自动不生效。",
+							desc: "给 AI 加一句「你现在是在钉钉里跟人聊天」的说明，它回话会更短、更像聊天。只在钉钉发来的那一轮生效，在桌面端打字时自动不生效。",
 							open: isOpen("prompt"),
 							onToggle: toggleGroup,
 						},
 							createElement("label", { className: "wx_check" },
 								createElement("input", { type: "checkbox", checked: !!form?.surfacePromptEnabled, onChange: (e) => setForm({ ...form, surfacePromptEnabled: e.target.checked }) }),
-								createElement("span", null, "微信渠道提示词"),
-								createElement(HelpTip, { text: "打开后，微信发来的那一轮会带上下面这段话，让它知道自己在微信里跟你聊天；在桌面端打字时不会带上。微信端也能用 /surface on|off 切换。" })),
+								createElement("span", null, "钉钉渠道提示词"),
+								createElement(HelpTip, { text: "打开后，钉钉发来的那一轮会带上下面这段话，让它知道自己在钉钉里跟你聊天；在桌面端打字时不会带上。钉钉端也能用 /surface on|off 切换。" })),
 							createElement("div", { className: "wx_form" },
 								createElement("label", { className: "wide" },
 									createElement("span", { className: "wx_field_label" }, "提示词正文",
 										createElement("code", { className: "wx_key" }, "surfacePrompt"),
-										createElement(HelpTip, { text: "只在这个页面里改。微信发消息时这段文字会一起带给 AI；留空就等于不注入。" })),
+										createElement(HelpTip, { text: "只在这个页面里改。钉钉发消息时这段文字会一起带给 AI；留空就等于不注入。" })),
 									createElement("textarea", {
 										value: form.surfacePrompt,
 										onChange: set("surfacePrompt"),
-										placeholder: "你正在通过微信(WeChat)与用户聊天…",
+										placeholder: "你正在通过钉钉(DingTalk)与用户聊天…",
 										disabled: !form?.surfacePromptEnabled,
 									})),
 							),
@@ -1160,19 +1300,19 @@ window.__ModuleLoader__.load({
 							id: "security",
 							title: "安全边界",
 							summary: securitySummary,
-							desc: "默认全部关着，也就是权限最小的状态。下面任何一项打开，都等于让一条微信消息获得更大的本机权限，请确认你真的需要。",
+							desc: "默认全部关着，也就是权限最小的状态。下面任何一项打开，都等于让一条钉钉消息获得更大的本机权限，请确认你真的需要。",
 							open: isOpen("security"),
 							onToggle: toggleGroup,
 						},
 							createElement("div", { className: "wx_toggles single" },
 								createElement("label", { className: "wx_check" },
 									createElement("input", { type: "checkbox", checked: !!form?.allowRemotePermissionEscalation, onChange: (e) => setForm({ ...form, allowRemotePermissionEscalation: e.target.checked }) }),
-									createElement("span", null, "允许微信放宽全局默认权限"),
-									createElement(HelpTip, { text: "默认关闭：在微信里发 /perm default 只能把默认权限调严，不能调松（danger-full-access 这种放开的会被拒绝）。因为那个默认值是对所有新会话生效的，跟微信无关，属于提权，只该在本机设置页点。当前会话的 /perm switch 不受影响。确实需要远程改全局默认时才打开。" })),
+									createElement("span", null, "允许钉钉放宽全局默认权限"),
+									createElement(HelpTip, { text: "默认关闭：在钉钉里发 /perm default 只能把默认权限调严，不能调松（danger-full-access 这种放开的会被拒绝）。因为那个默认值是对所有新会话生效的，跟钉钉无关，属于提权，只该在本机设置页点。当前会话的 /perm switch 不受影响。确实需要远程改全局默认时才打开。" })),
 								createElement("label", { className: "wx_check" },
 									createElement("input", { type: "checkbox", checked: !!form?.allowAnyFilePath, onChange: (e) => setForm({ ...form, allowAnyFilePath: e.target.checked }) }),
-									createElement("span", null, "允许 send_wechat 发送任意路径"),
-									createElement(HelpTip, { text: "默认关闭：AI 只能把你当前项目里的文件发到微信，别处的一律拒绝。打开后它能把电脑上任意文件发给你——只在你确实需要时才打开。" })),
+									createElement("span", null, "允许 send_dingtalk 发送任意路径"),
+									createElement(HelpTip, { text: "默认关闭：AI 只能把你当前项目里的文件发到钉钉，别处的一律拒绝。打开后它能把电脑上任意文件发给你——只在你确实需要时才打开。" })),
 							),
 							createElement("div", { className: "wx_form" },
 								createElement("label", null,
@@ -1188,7 +1328,7 @@ window.__ModuleLoader__.load({
 					createElement("div", { className: "wx_row", style: { marginTop: "4px" } },
 						createElement("button", { className: "wx_btn primary", onClick: saveConfig, disabled: busy !== "" || !form }, busy === "config" ? "…" : "保存配置"),
 						dirty ? createElement("span", { className: "wx_dirty" }, "● 有未保存的修改") : null,
-						(status?.users && status.users.length === 0) ? createElement("span", { className: "wx_meta" }, "（暂无绑定用户也可保存，重新扫码后仍然生效）") : null,
+						(status?.users && status.users.length === 0) ? createElement("span", { className: "wx_meta" }, "（暂无绑定用户也可以先保存，对方发来第一条消息后自动绑定）") : null,
 					),
 				),
 
@@ -1206,22 +1346,23 @@ window.__ModuleLoader__.load({
 							createElement("span", null, "⚠"),
 							createElement("span", null, "已知限制"),
 						),
-						createElement("span", { className: "wx_group_summary" }, isOpen("limits") ? "" : "3 条微信平台限制"),
+						createElement("span", { className: "wx_group_summary" }, isOpen("limits") ? "" : "4 条钉钉使用须知"),
 					),
 					isOpen("limits")
 						? createElement("ol", { id: "wx_group_limits" },
-							createElement("li", null, "微信 iLink 通道限制：bot 单窗口最多连续向同一用户发送 10 条消息，达到上限后必须由用户在微信端主动发一条消息才能解锁并继续推送（超过的部分会进 /next 缓存队列）。"),
-							createElement("li", null, "用户最后一次在微信端发消息后的 24 小时内 bot 可以主动向其发送消息，超过 24 小时未互动则需要用户先在微信发一条消息才能继续接收 bot 回复（微信平台策略，非本插件限制）。"),
-							createElement("li", null, "发不出原生语音气泡：bot 发的语音条会被微信客户端整条丢弃——服务端返回成功、审计也记成已发送，手机端却什么都没有（连占位都没有），所以目前音频都当作普通文件发送。另外入站语音不受影响，会被微信自动转成文字，DSH 无需配置语音转文本。"),
+							createElement("li", null, "机器人只能回复发起会话的人：钉钉机器人无法主动给没跟它说过话的人发消息。本插件按单用户绑定，第一个给机器人发消息的人会被锁定为唯一对话方；换人需要先清除凭据重新绑定。"),
+							createElement("li", null, "Stream 长连接需要本机能访问 api.dingtalk.com 与 oapi.dingtalk.com。企业内网、代理或防火墙拦截时，面板会一直停在「正在连接」并不断重连——请先确认这两个域名可达。"),
+							createElement("li", null, "文件与图片都走钉钉机器人消息发送，大小受钉钉限制。超过上面「外发文件上限」或钉钉侧上限的附件会被直接拒绝，不会先读进内存。"),
+							createElement("li", null, "AI 卡片模板可以在钉钉开发者后台自定义：把模板 ID 填进上面的「AI 卡片模板 ID」即可覆盖内置模板。自定义模板需与本插件写入的卡片变量保持一致，否则卡片会显示为空。"),
 						)
-						: null,
+					: null,
 				),
 			);
 		}
 
 		function apply(ctx) {
 			// Park the registration on the plugin's fiber. `slots.inject`
-			// returns a disposer; dropping it leaves the WeChat panel
+			// returns a disposer; dropping it leaves the DingTalk panel
 			// registered after the plugin is unloaded (and re-registering on
 			// the next load stacks a duplicate entry). `ctx.effect` is the
 			// documented owner for exactly this (see ui-sidebar-terminal /
@@ -1229,10 +1370,10 @@ window.__ModuleLoader__.load({
 			// client kernel that predates it.
 			const register = () => ctx.slots.inject("settings.section", () => ctx.slots.register({
 				name: "settings.section",
-				id: "wechat",
+				id: "dingtalk",
 				order: 40,
-				label: "WeChat",
-			}, WechatSection));
+				label: "钉钉",
+			}, DingtalkSection));
 			if (ctx.effect) ctx.effect(register);
 			else register();
 		}

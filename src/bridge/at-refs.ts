@@ -12,7 +12,7 @@
  *     section (`FILE_REFERENCE_PROMPT`) so the model calls `read` instead of
  *     pretending it inspected the file.
  *
- * WeChat has no caret, so `/at` stages these tokens and the bridge prepends
+ * DingTalk has no caret, so `/at` stages these tokens and the bridge prepends
  * them to the next message. This module is the whole spelling layer: pure,
  * dependency-free, and byte-compatible with the host's own grammar (verified
  * against `dsh-session-reference/lib/types/uri.js` and
@@ -22,7 +22,7 @@
  * returns an UNCLOSED `@"dir/` for a directory while completion descends
  * another level. `/at` emits finished prompt text, so a quoted directory is
  * closed (`@"my dir/"`) — the open quote exists only to keep a completion
- * menu alive, which WeChat does not have.
+ * menu alive, which DingTalk does not have.
  */
 
 /** URI scheme reserved by the host for session snapshots. */
@@ -100,7 +100,7 @@ export interface StagedReference {
  * only while the user's own words happen to end in whitespace: `/at f` staged
  * after `没事，我测试@功能而已` produced the literal
  * `…而已@"C:/…/test - 副本.txt"`, whose `@` is preceded by 「已」 → no chip, no
- * click-through, just text (the report: 「看起来没正常@文件」). The WeChat upload
+ * click-through, just text (the report: 「看起来没正常@文件」). The DingTalk upload
  * path never showed the bug because it emits `[收到文件: name] @path` with the
  * boundary inside its own block.
  *
@@ -169,7 +169,7 @@ function stripEdgeMarks(value: string): string {
 /**
  * Whether the text contains an invisible formatting mark anywhere.
  *
- * Exists so a refusal can name the cause: a path that looks correct in WeChat
+ * Exists so a refusal can name the cause: a path that looks correct in DingTalk
  * but fails to resolve usually carries one of these, and the user cannot see it.
  */
 export function hasInvisibleMarks(raw: string): boolean {

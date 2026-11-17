@@ -5,7 +5,7 @@
  * https://github.com/pan17/wechat-opencode (src/adapter/question-format.ts)
  *
  * Public functions:
- *   - formatQuestionForWeChat(items) — render prompts for WeChat display
+ *   - formatQuestionForDingTalk(items) — render prompts for DingTalk display
  *   - parseQuestionReply(text, items) — parse user reply into answers
  *
  * Parsing strategy (from the reference):
@@ -43,11 +43,11 @@ export interface ParseResult {
 // ─── Public: format ───
 
 /**
- * Render a question (or set of questions) as a WeChat-friendly plain-text
- * message. The output stays within the 4000-char WeChat chunk limit and
+ * Render a question (or set of questions) as a DingTalk-friendly plain-text
+ * message. The output stays within one `textChunkLimit` (4000-char) chunk and
  * uses emoji + indentation for visual structure.
  */
-export function formatQuestionForWeChat(
+export function formatQuestionForDingTalk(
   items: ReadonlyArray<AskUserQuestionItem>,
 ): string {
   if (items.length === 0) return "";
@@ -58,7 +58,7 @@ export function formatQuestionForWeChat(
 // ─── Public: parse ───
 
 /**
- * Parse a WeChat user reply into per-question answers. See file-header
+ * Parse a DingTalk user reply into per-question answers. See file-header
  * JSDoc for the 4-strategy detection logic.
  */
 export function parseQuestionReply(

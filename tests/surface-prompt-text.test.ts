@@ -7,38 +7,38 @@ import { DEFAULT_SURFACE_PROMPT } from "../src/config.js";
 import {
   sanitizeRuntimeContextText,
   sessionIdFromAssembleContext,
-  weChatSurfaceText,
+  dingTalkSurfaceText,
 } from "../src/surface-prompt.js";
 
-describe("weChatSurfaceText", () => {
-  it("returns the prompt only when enabled and the last source is wechat", () => {
+describe("dingTalkSurfaceText", () => {
+  it("returns the prompt only when enabled and the last source is dingtalk", () => {
     expect(
-      weChatSurfaceText({
+      dingTalkSurfaceText({
         enabled: true,
         prompt: DEFAULT_SURFACE_PROMPT,
-        source: "wechat",
+        source: "dingtalk",
       }),
     ).toBe(DEFAULT_SURFACE_PROMPT);
   });
 
   it("hides the prompt for gui / missing source / disabled / blank text", () => {
     expect(
-      weChatSurfaceText({ enabled: true, prompt: DEFAULT_SURFACE_PROMPT, source: "gui" }),
+      dingTalkSurfaceText({ enabled: true, prompt: DEFAULT_SURFACE_PROMPT, source: "gui" }),
     ).toBe("");
     expect(
-      weChatSurfaceText({ enabled: true, prompt: DEFAULT_SURFACE_PROMPT, source: undefined }),
+      dingTalkSurfaceText({ enabled: true, prompt: DEFAULT_SURFACE_PROMPT, source: undefined }),
     ).toBe("");
     expect(
-      weChatSurfaceText({ enabled: false, prompt: DEFAULT_SURFACE_PROMPT, source: "wechat" }),
+      dingTalkSurfaceText({ enabled: false, prompt: DEFAULT_SURFACE_PROMPT, source: "dingtalk" }),
     ).toBe("");
-    expect(weChatSurfaceText({ enabled: true, prompt: "   ", source: "wechat" })).toBe("");
+    expect(dingTalkSurfaceText({ enabled: true, prompt: "   ", source: "dingtalk" })).toBe("");
   });
 
   it("breaks {{variable}} groups so DSH interpolate cannot throw", () => {
-    const text = weChatSurfaceText({
+    const text = dingTalkSurfaceText({
       enabled: true,
       prompt: "hello {{model}} world",
-      source: "wechat",
+      source: "dingtalk",
     });
     expect(text).toBe("hello { {model}} world");
     expect(text).not.toContain("{{");

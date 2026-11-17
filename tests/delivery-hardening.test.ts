@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -14,24 +15,24 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-vi.mock("../src/weixin/api.js", () => ({
-  sendTyping: () => Promise.resolve(undefined),
-  getConfig: () => Promise.resolve({ typing_ticket: "tk" }),
-  isSessionTimeoutError: () => false,
-  isMessageLimitError: () => false,
-  isInvalidRequestError: () => false,
-}));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 const live: Array<{ stop(): Promise<void> }> = [];
 
@@ -60,17 +61,11 @@ function makeBridge(patch: Record<string, unknown> = {}, ctxExtra: Record<string
     },
     ...ctxExtra,
   };
-  const bridge = new WeChatDSHBridge(
+  const bridge = new DingTalkDSHBridge(
     { get: (name: string) => services[name], on: () => () => {} },
-    { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 0, ...patch },
+    { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 0, ...patch },
   );
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "bot",
-    savedAt: "",
-  };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   (bridge as any).state.ensureUser("u1", dir);
   (bridge as any).state.update("u1", { sessionId: "wx-s1" });
   live.push(bridge);
@@ -92,14 +87,8 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const asInbound = (bridge: unknown) => bridge as { handleMessage(m: unknown): Promise<void> };
-const textMessage = (text: string, messageId?: number) => ({
-  message_type: MessageType.USER,
-  from_user_id: "u1",
-  context_token: "tok",
-  ...(messageId !== undefined ? { message_id: messageId } : {}),
-  item_list: [{ type: 1, text_item: { text } }],
-});
-const replies = () => sendTextMessage.mock.calls.map((c) => String(c[1]));
+const textMessage = (text: string, messageId?: number) => (inboundText(text, { messageId: messageId === undefined ? undefined : String(messageId) }));
+const replies = () => sendTextMessage.mock.calls.map((c) => String(c[0]));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -127,11 +116,11 @@ describe("S5 — card reachability is confirmed before the pushed-mark is taken"
   it("does not claim the mark while the bot is logged out, and delivers on recovery", async () => {
     const { bridge } = makeBridge();
     const anyBridge = bridge as unknown as {
-      token: unknown;
+      credentials: unknown;
       isCardPushed(userId: string, rpcId: string): boolean;
     };
-    const savedToken = anyBridge.token;
-    anyBridge.token = null; // logged out: sendReply DROPS rather than parks
+    const savedCredentials = anyBridge.credentials;
+    anyBridge.credentials = null; // logged out: sendReply DROPS rather than parks
 
     seedApprovalCard(bridge);
     expect(sendTextMessage).not.toHaveBeenCalled();
@@ -140,19 +129,21 @@ describe("S5 — card reachability is confirmed before the pushed-mark is taken"
     expect(anyBridge.isCardPushed("u1", "rpc-1")).toBe(false);
 
     // Recovery, then the normal "push every unseen card" path.
-    anyBridge.token = savedToken;
+    anyBridge.credentials = savedCredentials;
     await asInbound(bridge).handleMessage(textMessage("/notify on"));
     expect(replies().some((r) => r.includes("pwsh"))).toBe(true);
     expect(anyBridge.isCardPushed("u1", "rpc-1")).toBe(true);
   });
 
-  it("does not claim the mark after -14 give-up either", () => {
+  it("does not claim the mark after the credentials are rejected either", () => {
     const { bridge } = makeBridge();
     const anyBridge = bridge as unknown as {
-      tokenGiveUp: boolean;
+      credentialsRejected: boolean;
       isCardPushed(userId: string, rpcId: string): boolean;
     };
-    anyBridge.tokenGiveUp = true;
+    // DingTalk refused the AppKey/AppSecret: retrying cannot help, so nothing
+    // may be marked as delivered.
+    anyBridge.credentialsRejected = true;
     seedApprovalCard(bridge, "rpc-2");
     expect(anyBridge.isCardPushed("u1", "rpc-2")).toBe(false);
     expect(sendTextMessage).not.toHaveBeenCalled();
@@ -197,7 +188,7 @@ describe("R1 — outbound serialization fails loudly, with an escape", () => {
     });
 
     const outcome = await within(
-      bridge.handleSendWeChat("wx-s1", { text: "outer" }),
+      bridge.handleSendDingTalk("wx-s1", { text: "outer" }),
       3000,
     ).then((result) => {
       outerSettled = result !== "timeout";
@@ -288,28 +279,28 @@ describe("R2 — bounded per-session maps", () => {
     expect(map.get("act-519")).toBe(1_000 + 519);
   });
 
-  it("expires a WeChat message-id mark that is never echoed (TTL), via the real inbound entry", async () => {
+  it("expires a DingTalk message-id mark that is never echoed (TTL), via the real inbound entry", async () => {
     vi.useFakeTimers();
     const { bridge } = makeBridge();
-    const anyBridge = bridge as unknown as { wechatMessageIds: Map<string, number> };
+    const anyBridge = bridge as unknown as { dingTalkMessageIds: Map<string, number> };
     await asInbound(bridge).handleMessage(textMessage("你好", 9_001));
-    expect(anyBridge.wechatMessageIds.size).toBe(1);
+    expect(anyBridge.dingTalkMessageIds.size).toBe(1);
     await vi.advanceTimersByTimeAsync(10 * 60_000 + 5);
     // The mark is one-shot with an armed release: an echo that never arrives
     // must not pin the id for the process lifetime.
-    expect(anyBridge.wechatMessageIds.size).toBe(0);
+    expect(anyBridge.dingTalkMessageIds.size).toBe(0);
   });
 
-  it("caps wechatMessageIds as a hard ceiling above the TTL", () => {
+  it("caps dingTalkMessageIds as a hard ceiling above the TTL", () => {
     const { bridge } = makeBridge();
     const anyBridge = bridge as unknown as {
-      wechatMessageIds: Map<string, number>;
-      markWechatMessage(id: string): void;
+      dingTalkMessageIds: Map<string, number>;
+      markDingTalkMessage(id: string): void;
     };
-    for (let i = 0; i < 600; i++) anyBridge.markWechatMessage(`id-${i}`);
-    expect(anyBridge.wechatMessageIds.size).toBeLessThanOrEqual(512);
-    expect(anyBridge.wechatMessageIds.has("id-0")).toBe(false);
-    expect(anyBridge.wechatMessageIds.has("id-599")).toBe(true);
+    for (let i = 0; i < 600; i++) anyBridge.markDingTalkMessage(`id-${i}`);
+    expect(anyBridge.dingTalkMessageIds.size).toBeLessThanOrEqual(512);
+    expect(anyBridge.dingTalkMessageIds.has("id-0")).toBe(false);
+    expect(anyBridge.dingTalkMessageIds.has("id-599")).toBe(true);
   });
 
   it("caps modelOverrides and keeps the newest sessions' overrides", async () => {
@@ -354,9 +345,9 @@ describe("R3 — state.json reload keeps the whole bounded outbound queue", () =
       outbound: { version: 1, peerUserId: "u1", messageCount: 3, queue },
     }), "utf-8");
 
-    const bridge = new WeChatDSHBridge(
+    const bridge = new DingTalkDSHBridge(
       { get: () => undefined, on: () => () => {} },
-      { ...defaultConfig(), storageDir: dir, mergeSilenceMs: 0 },
+      { ...defaultConfig(), cardStreaming: false, storageDir: dir, mergeSilenceMs: 0 },
     );
     live.push(bridge);
     const restored = (bridge as unknown as { outboundCache: Array<{ text?: string }> }).outboundCache;

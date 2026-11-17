@@ -1,23 +1,25 @@
 /**
- * Configuration types and defaults for dsh-wechat.
+ * Configuration types and defaults for dsh-dingtalk.
  */
 
 import path from "node:path";
 import os from "node:os";
 
-export interface WeChatDSHConfig {
-  /** WeChat iLink gateway base URL. */
-  baseUrl: string;
-  /** WeChat CDN base URL (media upload/download). */
-  cdnBaseUrl: string;
-  /** iLink bot type. */
-  botType: string;
-  /** Storage directory (token, sync-buf, session mapping). */
+export interface DingTalkDSHConfig {
+  /** Storage directory (credentials, config, session mapping, inbound files). */
   storageDir: string;
   /** Working directory for newly created DSH sessions. */
   cwd: string;
-  /** WeChat single-message length limit (chars). */
+  /** DingTalk single-message length limit (chars). */
   textChunkLimit: number;
+  /**
+   * 用 AI 卡片承载回答（Streaming AI Card）。
+   *
+   * `true`（默认）：每一轮对话创建一张卡片，工作步骤和最终回复都在同一张卡片里
+   * 流式更新，长任务不会刷出一屏消息；`false` 退化为普通文本/Markdown 消息，
+   * 一条条发送（老版本行为，也是卡片接口不可用时的兜底）。
+   */
+  cardStreaming: boolean;
   /** Soft timeout for question/permission cards (ms). */
   cardTimeoutMs: number;
   /** Cross-session decision push (full permission/question cards of non-current sessions). Default off. */
@@ -25,7 +27,7 @@ export interface WeChatDSHConfig {
   /**
    * Background-task completion/error notices for non-current sessions.
    * Independent of `crossSessionNotify` (which now only gates decision
-   * cards); default off so only decision cards reach WeChat unless enabled.
+   * cards); default off so only decision cards reach DingTalk unless enabled.
    */
   notifyTaskEvents: boolean;
   /**
@@ -36,7 +38,7 @@ export interface WeChatDSHConfig {
    * of the finished session's answer is shown, never whether a notice is sent
    * at all. Default `false`, i.e. the historical one-glance card: a phone
    * reader usually wants "done, and here is the gist", and one long answer
-   * pushes the next notice off the screen (WeChat's rolling 10-message window
+   * pushes the next notice off the screen (the chat window itself bounds
    * is shared with ordinary replies). Turn it on when the notice IS the
    * deliverable — a background session's conclusion is the thing you asked
    * for and switching into that session to read it is the extra step.
@@ -61,35 +63,34 @@ export interface WeChatDSHConfig {
   finalOnlyIdleMs: number;
   /** `minimal` hard ceiling (ms): after this, deliver whatever is held. */
   finalOnlyCeilingMs: number;
-  /** Inject the WeChat surface prompt while the last user message came from WeChat. Default off. */
+  /** Inject the DingTalk surface prompt while the last user message came from DingTalk. Default off. */
   surfacePromptEnabled: boolean;
-  /** Runtime-context text injected for WeChat-driven turns (edited from the settings page). */
+  /** Runtime-context text injected for DingTalk-driven turns (edited from the settings page). */
   surfacePrompt: string;
   /**
-   * Per-minute cap on agent-initiated `send_wechat` pushes. `0` disables the
-   * cap. A runaway agent loop can otherwise spend the whole 10-message
-   * gateway window on narration and leave no room for the answer; at the cap
-   * the tool returns `ok:false` so the model stops pushing instead of the
-   * bridge silently dropping what it sent.
+   * Per-minute cap on agent-initiated `send_dingtalk` pushes. `0` disables the
+   * cap. A runaway agent loop can otherwise bury the answer under narration;
+   * at the cap the tool returns `ok:false` so the model stops pushing instead
+   * of the bridge silently dropping what it sent.
    */
-  sendWechatRateLimitPerMinute: number;
+  sendRateLimitPerMinute: number;
   /**
-   * Inbound allowlist of WeChat user ids. EMPTY (the default) keeps the
+   * Inbound allowlist of DingTalk staff ids. EMPTY (the default) keeps the
    * historical single-peer behaviour: the first inbound user becomes the
    * bound peer. Non-empty means only those ids are processed — anyone else
    * is ignored with a log line, never answered.
    *
    * On upgrade the bridge SEEDS this list from the already bound peer when it
-   * is still empty (see `WeChatDSHBridge.seedAllowlistFromPeer`): before that,
+   * is still empty (see `DingTalkDSHBridge.seedAllowlistFromPeer`): before that,
    * an install which had already been claimed by one user would hand ownership
    * to whoever messaged first after the upgrade. A brand-new install (no bound
    * peer yet) keeps first-contact-wins.
    */
   allowedUsers: string[];
   /**
-   * Allow `/perm default <preset>` from WeChat to raise the GLOBAL, persistent
+   * Allow `/perm default <preset>` from DingTalk to raise the GLOBAL, persistent
    * permission default (`permission.defaultPreset`, which applies to every
-   * future session of this DSH install, WeChat-related or not).
+   * future session of this DSH install, DingTalk-related or not).
    *
    * Default `false`: a chat message may only write a default that does not
    * escalate — a preset whose resolved sandbox is `danger-full-access` or
@@ -99,7 +100,7 @@ export interface WeChatDSHConfig {
    */
   allowRemotePermissionEscalation: boolean;
   /**
-   * Allow `send_wechat` to read ANY absolute path on the host.
+   * Allow `send_dingtalk` to read ANY absolute path on the host.
    *
    * Default `false`, which confines the tool to files inside the CALLING
    * session's working directory or a registered workspace: without a bound,
@@ -109,18 +110,18 @@ export interface WeChatDSHConfig {
    */
   allowAnyFilePath: boolean;
   /**
-   * Hard size ceiling for a file handed to `send_wechat` (bytes). A larger
+   * Hard size ceiling for a file handed to `send_dingtalk` (bytes). A larger
    * file is refused before it is read or queued, so an agent cannot turn the
    * bridge into a memory/spool amplifier. Default 20 MiB.
    */
   maxOutgoingFileBytes: number;
   /**
-   * Inbound merge window (打字合并): consecutive WeChat text messages from the
+   * Inbound merge window (打字合并): consecutive DingTalk text messages from the
    * peer are buffered per chat and delivered as ONE prompt instead of one turn
    * per message, so a thought typed as five bubbles costs one turn.
    *
-   * Default `false` — every WeChat message is its own turn unless the operator
-   * opts in (from WeChat with `/merge on`, or in the settings page). Batching
+   * Default `false` — every DingTalk message is its own turn unless the operator
+   * opts in (from DingTalk with `/merge on`, or in the settings page). Batching
    * changes what "one turn" MEANS — a turn can then carry several user messages
    * — and it adds a few seconds of latency per message, which is the wrong
    * trade for the short imperative commands that dominate this channel. Opt-in
@@ -234,10 +235,10 @@ export interface WeChatDSHConfig {
   passthrough: boolean;
 }
 
-/** See {@link WeChatDSHConfig.statusMode}. */
+/** See {@link DingTalkDSHConfig.statusMode}. */
 export type StatusMode = "brief" | "full";
 
-/** See {@link WeChatDSHConfig.workSteps}. */
+/** See {@link DingTalkDSHConfig.workSteps}. */
 export type WorkStepsMode = "minimal" | "concise" | "standard";
 
 /** The three work-steps modes, in the order the settings menu shows them. */
@@ -273,9 +274,9 @@ export function normalizeWorkStepsConfig(raw: Record<string, unknown>): void {
   delete raw.finalOnly;
 }
 
-/** Default WeChat surface prompt — injected as a runtime-context snapshot. */
+/** Default DingTalk surface prompt — injected as a runtime-context snapshot. */
 export const DEFAULT_SURFACE_PROMPT =
-  "你正在通过微信(WeChat)与用户聊天。回复会发送到微信，请使用适合微信阅读的格式（支持简单的 Markdown、适度使用 emoji、避免过长的表格）。";
+  "你正在通过钉钉(DingTalk)与用户聊天。回复会以 Markdown 卡片发送到钉钉，请使用 Markdown 排版（代码块、列表、表格均可，适度使用 emoji）。";
 
 /**
  * Superseded built-in prompts. `surfacePrompt` is persisted verbatim once the
@@ -286,20 +287,19 @@ export const DEFAULT_SURFACE_PROMPT =
  */
 export const LEGACY_SURFACE_PROMPTS: readonly string[] = [
   "你正在通过微信(WeChat)与用户聊天。回复会发送到微信，请使用适合微信阅读的格式（纯文本、适度使用 emoji、避免过长的表格）。",
+  "你正在通过微信(WeChat)与用户聊天。回复会发送到微信，请使用适合微信阅读的格式（支持简单的 Markdown、适度使用 emoji、避免过长的表格）。",
 ];
 
 export function defaultStorageDir(): string {
-  return path.join(os.homedir(), ".dsh-wechat");
+  return path.join(os.homedir(), ".dsh-dingtalk");
 }
 
-export function defaultConfig(): WeChatDSHConfig {
+export function defaultConfig(): DingTalkDSHConfig {
   return {
-    baseUrl: "https://ilinkai.weixin.qq.com",
-    cdnBaseUrl: "https://novac2c.cdn.weixin.qq.com/c2c",
-    botType: "3",
     storageDir: defaultStorageDir(),
     cwd: process.cwd(),
     textChunkLimit: 4000,
+    cardStreaming: true,
     cardTimeoutMs: 30 * 60_000,
     crossSessionNotify: false,
     notifyTaskEvents: false,
@@ -311,7 +311,7 @@ export function defaultConfig(): WeChatDSHConfig {
     finalOnlyCeilingMs: 10 * 60_000,
     surfacePromptEnabled: false,
     surfacePrompt: DEFAULT_SURFACE_PROMPT,
-    sendWechatRateLimitPerMinute: 10,
+    sendRateLimitPerMinute: 10,
     allowedUsers: [],
     allowRemotePermissionEscalation: false,
     allowAnyFilePath: false,

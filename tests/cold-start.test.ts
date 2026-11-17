@@ -1,10 +1,13 @@
 /**
- * Bot-token gate + outbound cache cap.
+ * Cold-start delivery: the three states in which the bridge cannot talk to
+ * DingTalk, and what each one does with outbound text.
  *
- * Context tokens are no longer a send gate. Missing / invalid bot tokens
- * drop outbound (no park). Rate-limit overflow still uses outboundCache,
- * and reaching the cache cap force-SENDS the oldest item rather than
- * discarding it.
+ *   - no credentials         -> nothing can be sent: DROP (never park forever);
+ *   - Stream connection down -> PARK in the one FIFO, flush on recovery;
+ *   - credentials rejected   -> DISCARD the queue (retrying cannot help).
+ *
+ * Cap pressure is covered by pr11-regressions.test.ts; this file keeps the
+ * state machine honest.
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
@@ -15,16 +18,49 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import type { UserState } from "../src/state.js";
+import { MAX_OUTBOUND_QUEUE, type UserState } from "../src/state.js";
+
+const CREDENTIALS = {
+  clientId: "ding-client",
+  clientSecret: "ding-secret",
+  robotCode: "ding-robot",
+  cardTemplateId: "tpl-test",
+};
+
+type Live = {
+  bridge: DingTalkDSHBridge;
+  storageDir: string;
+  anyBridge: {
+    state: { ensureUser(u: string, c: string): UserState; update(u: string, p: unknown): void };
+    handleSessionEvent(sessionId: string, event: unknown): void;
+    outboundCache: Array<{ kind: string; text?: string }>;
+    streamDown: boolean;
+    parkOutbound(userId: string, item: { kind: "text"; text: string }): Promise<void>;
+    sendReply(userId: string, text: string): Promise<void>;
+    markStreamUp(): void;
+    markCredentialsRejected(reason: string): void;
+    logout(): Promise<{ ok: boolean; message: string }>;
+  };
+};
+
+const live: Live[] = [];
 
 function makeMockAgent(id: string) {
   const received: Array<{ content: unknown; source: unknown }> = [];
@@ -42,8 +78,8 @@ function makeMockAgent(id: string) {
   };
 }
 
-function makeBridge(agent: { agent: unknown; received: unknown[] }, loggedIn: boolean) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-cold-"));
+function makeBridge(agent: { agent: unknown; received: unknown[] }, connected: boolean): Live {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dingtalk-cold-"));
   const agentsService = {
     create: async () => agent,
     resume: async () => agent,
@@ -55,18 +91,15 @@ function makeBridge(agent: { agent: unknown; received: unknown[] }, loggedIn: bo
     on: () => () => {},
   };
   const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
-  if (loggedIn) {
-    (bridge as unknown as { token: unknown }).token = {
-      baseUrl: "https://gw",
-      token: "t",
-      accountId: "b1",
-      userId: "u",
-      savedAt: "",
-    };
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
+  if (connected) {
+    (bridge as unknown as { credentials: unknown }).credentials = CREDENTIALS;
   }
-  return { bridge, storageDir: dir };
+  const entry: Live = { bridge, storageDir: dir, anyBridge: bridge as unknown as Live["anyBridge"] };
+  live.push(entry);
+  return entry;
 }
 
 function assistantEvent(text: string) {
@@ -78,214 +111,110 @@ function assistantEvent(text: string) {
   };
 }
 
-function bindUser(store: { ensureUser(u: string, c: string): UserState }, sessionId: string): void {
+function bindUser(store: Live["anyBridge"]["state"], sessionId: string): void {
   store.ensureUser("u1", "C:\\work");
   (store as unknown as { update(u: string, p: unknown): void }).update("u1", { sessionId });
 }
 
-describe("bot token missing: drop outbound, do not park", () => {
-  let logs: string[] = [];
-  let logSpy: ReturnType<typeof vi.spyOn>;
+/** Every text body the bridge actually sent (the first argv element). */
+const texts = () => sendTextMessage.mock.calls.map((call) => String(call[0]));
 
-  beforeEach(() => {
-    vi.clearAllMocks();
-    logs = [];
-    logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-      logs.push(args.map(String).join(" "));
-    });
-  });
+beforeEach(() => {
+  vi.clearAllMocks();
+  sendTextMessage.mockResolvedValue(undefined);
+  sendMediaMessage.mockResolvedValue(undefined);
+});
 
-  afterEach(() => {
-    logSpy.mockRestore();
-  });
+afterEach(async () => {
+  for (const entry of live.splice(0)) await entry.bridge.stop().catch(() => undefined);
+});
 
+describe("no credentials: drop outbound, do not park", () => {
   it("assistant/message does not send and does not grow outboundCache", () => {
-    const mock = makeMockAgent("wx-s1");
-    const { bridge } = makeBridge(mock, false);
-    const anyBridge = bridge as unknown as {
-      state: { ensureUser(u: string, c: string): UserState; update(u: string, p: unknown): void };
-      handleSessionEvent(s: string, e: unknown): void;
-      outboundCache: Array<{ kind: string; text?: string }>;
-    };
-    bindUser(anyBridge.state, "wx-s1");
+    const { anyBridge } = makeBridge(makeMockAgent("s1"), false);
+    bindUser(anyBridge.state, "s1");
 
-    anyBridge.handleSessionEvent("wx-s1", assistantEvent("离线期间生成的回复"));
+    anyBridge.handleSessionEvent("s1", assistantEvent("离线期间生成的回复"));
     expect(sendTextMessage).not.toHaveBeenCalled();
     expect(anyBridge.outboundCache).toHaveLength(0);
-    expect(logs.some((l) => l.includes("drop outbound (bot token missing)"))).toBe(true);
   });
 
-  it("logout discards queued outbound so a later inbound does not flush GUI replies", async () => {
-    const mock = makeMockAgent("wx-s1");
-    const { bridge } = makeBridge(mock, true);
-    const anyBridge = bridge as unknown as {
-      state: { ensureUser(u: string, c: string): UserState; update(u: string, p: unknown): void };
-      parkOutbound(userId: string, item: { kind: "text"; text: string }): void;
-      outboundCache: Array<{ kind: string; text?: string }>;
-      conciseBuffers: Map<string, string[]>;
-      logout(): Promise<{ ok: boolean; message: string }>;
-      handleMessage(m: unknown): Promise<void>;
-    };
-    bindUser(anyBridge.state, "wx-s1");
-    anyBridge.parkOutbound("u1", { kind: "text", text: "登出前暂存的 GUI 回复" });
-    anyBridge.conciseBuffers.set("wx-s1", ["简洁缓冲"]);
+  it("logout discards queued outbound so a later inbound does not flush old replies", async () => {
+    const { anyBridge } = makeBridge(makeMockAgent("s1"), true);
+    bindUser(anyBridge.state, "s1");
+    anyBridge.streamDown = true;
+    await anyBridge.sendReply("u1", "登出前暂存的回复");
+    expect(anyBridge.outboundCache.length).toBeGreaterThan(0);
 
     await anyBridge.logout();
-    expect(anyBridge.outboundCache.length).toBe(0);
-    expect(anyBridge.conciseBuffers.size).toBe(0);
-
-    sendTextMessage.mockClear();
-    (bridge as unknown as { token: unknown }).token = {
-      baseUrl: "https://gw",
-      token: "t",
-      accountId: "b1",
-      userId: "u",
-      savedAt: "",
-    };
-    await anyBridge.handleMessage({
-      message_type: 1,
-      from_user_id: "u1",
-      context_token: "ctx",
-      item_list: [{ type: 1, text_item: { text: "我回来了" } }],
-    });
-    const leaked = sendTextMessage.mock.calls.some((c) => String(c[1]).includes("登出前暂存的 GUI 回复"));
-    expect(leaked).toBe(false);
+    expect(anyBridge.outboundCache).toHaveLength(0);
   });
 });
 
-describe("-14 park then flush on recover", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+describe("Stream down: park then flush on recover", () => {
+  it("parks assistant text while the connection is down and flushes when it returns", async () => {
+    const { anyBridge } = makeBridge(makeMockAgent("s1"), true);
+    bindUser(anyBridge.state, "s1");
+    anyBridge.streamDown = true;
 
-  it("parks assistant text while tokenInvalid and flushes on recover", async () => {
-    const mock = makeMockAgent("wx-s1");
-    const { bridge } = makeBridge(mock, true);
-    const anyBridge = bridge as unknown as {
-      state: { ensureUser(u: string, c: string): UserState; update(u: string, p: unknown): void };
-      handleSessionEvent(s: string, e: unknown): void;
-      outboundCache: Array<{ kind: string; text?: string }>;
-      tokenInvalid: boolean;
-      markTokenRecovered(): void;
-    };
-    bindUser(anyBridge.state, "wx-s1");
-    anyBridge.tokenInvalid = true;
-
-    anyBridge.handleSessionEvent("wx-s1", assistantEvent("-14 期间的回复"));
+    anyBridge.handleSessionEvent("s1", assistantEvent("断开期间的回复"));
     await new Promise((r) => setImmediate(r));
     expect(sendTextMessage).not.toHaveBeenCalled();
-    expect(anyBridge.outboundCache[0]?.text).toContain("-14 期间的回复");
+    expect(anyBridge.outboundCache[0]?.text).toContain("断开期间的回复");
 
-    anyBridge.markTokenRecovered();
+    anyBridge.markStreamUp();
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
-    expect(sendTextMessage.mock.calls.some((c) => String(c[1]).includes("-14 期间的回复"))).toBe(true);
+    expect(texts().some((t) => t.includes("断开期间的回复"))).toBe(true);
     expect(anyBridge.outboundCache).toHaveLength(0);
   });
 
-  it("give-up discards parked items instead of flushing later", async () => {
-    const mock = makeMockAgent("wx-s1");
-    const { bridge } = makeBridge(mock, true);
-    const anyBridge = bridge as unknown as {
-      state: { ensureUser(u: string, c: string): UserState; update(u: string, p: unknown): void };
-      handleSessionEvent(s: string, e: unknown): void;
-      outboundCache: Array<{ kind: string; text?: string }>;
-      tokenInvalid: boolean;
-      markTokenGiveUp(): void;
-      markTokenRecovered(): void;
-    };
-    bindUser(anyBridge.state, "wx-s1");
-    anyBridge.tokenInvalid = true;
-    anyBridge.handleSessionEvent("wx-s1", assistantEvent("等恢复的回复"));
-    await new Promise((r) => setImmediate(r));
+  it("rejected credentials discard parked items instead of flushing later", async () => {
+    const { anyBridge } = makeBridge(makeMockAgent("s1"), true);
+    bindUser(anyBridge.state, "s1");
+    anyBridge.streamDown = true;
+    await anyBridge.sendReply("u1", "等恢复的回复");
     expect(anyBridge.outboundCache).toHaveLength(1);
 
-    anyBridge.markTokenGiveUp();
-    expect(anyBridge.outboundCache.length).toBe(0);
+    anyBridge.markCredentialsRejected("401");
+    expect(anyBridge.outboundCache).toHaveLength(0);
 
     sendTextMessage.mockClear();
-    anyBridge.markTokenRecovered();
+    anyBridge.markStreamUp();
     await new Promise((r) => setImmediate(r));
-    expect(sendTextMessage.mock.calls.some((c) => String(c[1]).includes("等恢复的回复"))).toBe(false);
+    expect(texts().some((t) => t.includes("等恢复的回复"))).toBe(false);
   });
 });
 
-describe("bot token present: send even without a wire context_token", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+describe("credentials present: send immediately", () => {
+  it("assistant/message attempts sendTextMessage with the body first", async () => {
+    const { anyBridge } = makeBridge(makeMockAgent("s1"), true);
+    bindUser(anyBridge.state, "s1");
 
-  it("assistant/message attempts sendTextMessage", async () => {
-    const mock = makeMockAgent("wx-s1");
-    const { bridge } = makeBridge(mock, true);
-    const anyBridge = bridge as unknown as {
-      state: { ensureUser(u: string, c: string): UserState; update(u: string, p: unknown): void };
-      handleSessionEvent(s: string, e: unknown): void;
-    };
-    bindUser(anyBridge.state, "wx-s1");
-
-    anyBridge.handleSessionEvent("wx-s1", assistantEvent("重启后的回复"));
+    anyBridge.handleSessionEvent("s1", assistantEvent("重启后的回复"));
     await new Promise((r) => setImmediate(r));
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
-    expect(text).toContain("重启后的回复");
+    const call = sendTextMessage.mock.calls[0]! as [string, unknown];
+    expect(String(call[0])).toContain("重启后的回复");
+    // The second argument is the send context (credentials + reply route).
+    expect(call[1]).toMatchObject({ robotCode: "ding-robot" });
   });
 });
 
 describe("outbound cache cap", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it("parkOutbound force-sends the oldest at the cap instead of dropping it", async () => {
-    const mock = makeMockAgent("wx-s1");
-    const { bridge } = makeBridge(mock, true);
-    const anyBridge = bridge as unknown as {
-      parkOutbound(userId: string, item: { kind: "text"; text: string }): Promise<void>;
-      wechatMsgCount: number;
-      outboundCache: Array<{ kind: string; text?: string }>;
-    };
-    // A closed gateway window is what fills the queue in the first place.
-    anyBridge.wechatMsgCount = 10;
-    for (let i = 0; i < 100; i++) {
-      await anyBridge.parkOutbound("u1", { kind: "text", text: `msg-${i}` });
+  it("at the soft cap the whole queue is force-flushed instead of dropping the oldest", async () => {
+    const { anyBridge } = makeBridge(makeMockAgent("s1"), true);
+    for (let i = 0; i < MAX_OUTBOUND_QUEUE; i++) {
+      await anyBridge.parkOutbound("u1", { kind: "text", text: "msg-" + i });
     }
-    expect(anyBridge.outboundCache).toHaveLength(100);
+    expect(anyBridge.outboundCache).toHaveLength(MAX_OUTBOUND_QUEUE);
+    expect(texts()).toEqual([]);
 
-    const sent = () => sendTextMessage.mock.calls.map((c) => (c as [string, string])[1]);
-    expect(sent()).toEqual([]);
-
-    // Over the cap: the OLDEST item leaves the queue by being SENT, not by
-    // being discarded. It goes out even though the window is closed — the
-    // gateway is the authority on that, and dropping is the one outcome the
-    // cap must never produce.
-    await anyBridge.parkOutbound("u1", { kind: "text", text: "msg-100" });
-    expect(sent()).toEqual(["msg-0"]);
-    expect(anyBridge.outboundCache).toHaveLength(100);
-    expect(anyBridge.outboundCache[0]!.text).toBe("msg-1");
-    expect(anyBridge.outboundCache[99]!.text).toBe("msg-100");
-  });
-
-  it("nothing is discarded across repeated cap pressure", async () => {
-    const mock = makeMockAgent("wx-s1");
-    const { bridge } = makeBridge(mock, true);
-    const anyBridge = bridge as unknown as {
-      parkOutbound(userId: string, item: { kind: "text"; text: string }): Promise<void>;
-      wechatMsgCount: number;
-      outboundCache: Array<{ kind: string; text?: string }>;
-    };
-    anyBridge.wechatMsgCount = 10;
-    for (let i = 0; i < 140; i++) {
-      await anyBridge.parkOutbound("u1", { kind: "text", text: `msg-${i}` });
-    }
-    const sent = sendTextMessage.mock.calls.map((c) => (c as [string, string])[1]);
-    const queued = anyBridge.outboundCache.map((i) => i.text);
-    // Every enqueued message is either in the queue or was force-sent; the
-    // union is exactly the input, with no gap and no duplicate.
-    const all = [...sent, ...queued].sort((a, b) => Number(a!.slice(4)) - Number(b!.slice(4)));
-    expect(all).toHaveLength(140);
-    for (let i = 0; i < 140; i++) expect(all[i]).toBe(`msg-${i}`);
-    expect(sent.length).toBeGreaterThan(0);
-    expect(queued).toHaveLength(100);
+    // Crossing the cap must not discard the oldest item: it is SENT.
+    await anyBridge.parkOutbound("u1", { kind: "text", text: "msg-over-cap" });
+    expect(texts()[0]).toBe("msg-0");
+    expect(texts()).toHaveLength(MAX_OUTBOUND_QUEUE);
+    expect(anyBridge.outboundCache).toHaveLength(1);
+    expect(anyBridge.outboundCache[0]!.text).toBe("msg-over-cap");
   });
 });

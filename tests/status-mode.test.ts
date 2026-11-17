@@ -16,6 +16,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -23,14 +24,22 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import {
   BACKGROUND_JOB_DETAIL_MAX,
   parseStatusCommand,
@@ -40,7 +49,6 @@ import {
 } from "../src/bridge/slash.js";
 import { defaultConfig, type StatusMode } from "../src/config.js";
 import { ConfigStore } from "../src/config-store.js";
-import { MessageType } from "../src/weixin/types.js";
 
 // ─── harness ──────────────────────────────────────────────────────────────
 
@@ -107,7 +115,7 @@ interface BridgeOptions {
 }
 
 interface Harness {
-  bridge: WeChatDSHBridge;
+  bridge: DingTalkDSHBridge;
   /** Every `caller` argument `jobs.list` received. */
   jobListCallers: Array<string | undefined>;
   dir: string;
@@ -148,20 +156,15 @@ function makeBridge(opts: BridgeOptions = {}): Harness {
     on: () => () => {},
   };
 
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   if (opts.statusMode) cfg.statusMode = opts.statusMode;
   // A real ConfigStore over the throwaway dir: `/status brief|full` persists
   // through it exactly as it does in production (`bridge.persistEditable`).
   const configStore = new ConfigStore(dir);
-  const bridge = new WeChatDSHBridge(ctx, configStore.resolve(cfg), undefined, configStore);
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  const bridge = new DingTalkDSHBridge(ctx, configStore.resolve(cfg), undefined, configStore);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
 
   const stateApi = bridge as unknown as {
     state: {
@@ -177,22 +180,17 @@ function makeBridge(opts: BridgeOptions = {}): Harness {
   return { bridge, jobListCallers, dir };
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
 async function runStatus(harness: Harness, text = "/status"): Promise<string> {
   await (harness.bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-    wechatTextMessage(text),
+    dingtalkTextMessage(text),
   );
   const calls = sendTextMessage.mock.calls;
-  const last = calls[calls.length - 1]! as [string, string];
-  return last[1];
+  const last = calls[calls.length - 1]! as [string, unknown];
+  return last[0] as string;
 }
 
 // ─── 纯函数：投影分段 ─────────────────────────────────────────────────────

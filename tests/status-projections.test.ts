@@ -20,6 +20,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -27,17 +28,24 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { renderProjectionValue } from "../src/bridge/slash.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 function makeMockAgent(id: string) {
   return {
@@ -91,30 +99,20 @@ function makeBridge(opts: {
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   // These assertions describe the FULL rendering (four buckets). The shipped
   // default is `brief`, which prints only `[模式]` — see
   // `tests/status-mode.test.ts` for that half.
   cfg.statusMode = "full";
-  const bridge = new WeChatDSHBridge(ctx, cfg);
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   return bridge;
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
 describe("/status — session-level projection section (generic)", () => {
@@ -138,11 +136,11 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("── 会话级状态 ──");
     expect(text).toContain("[模式]");
     expect(text).toContain("• plan: on");
@@ -169,10 +167,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("• goal:");
     expect(text).toContain("active · ship · 3/");
   });
@@ -199,10 +197,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     const idxGoal = text.indexOf("• goal:");
     const idxPlan = text.indexOf("• plan:");
     const idxCustom = text.indexOf("• someCustom:");
@@ -224,10 +222,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).not.toContain("会话级状态");
     // Existing rows are still present.
     expect(text).toContain("• 工作区:");
@@ -250,10 +248,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("• goal: （无）");
   });
 
@@ -277,10 +275,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("• flag: true");
     expect(text).toContain("• counter: 42");
     expect(text).toContain("• label: ready");
@@ -300,10 +298,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).not.toContain("会话级状态");
     // Existing rows remain — projection failure must not poison the
     // whole /status output.
@@ -341,10 +339,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).not.toContain("会话级状态");
   });
 
@@ -364,10 +362,10 @@ describe("/status — session-level projection section (generic)", () => {
     }
 
     await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
-      wechatTextMessage("/status"),
+      dingtalkTextMessage("/status"),
     );
 
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     // The pre-existing rows from earlier versions stay unchanged.
     expect(text).toContain("📊 当前状态");
     expect(text).toContain("• 工作区:");

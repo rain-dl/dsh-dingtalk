@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -13,21 +14,28 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
 import {
   parseEnterCommand,
   isBypassSlashCommand,
   formatHelp,
 } from "../src/bridge/slash.js";
-import { MessageType } from "../src/weixin/types.js";
 
 // ─── Parser ───────────────────────────────────────────────────────────────
 
@@ -114,30 +122,20 @@ function makeBridge(
     get: (name: string) => services[name],
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   // This suite is about busy-Enter delivery, not about the inbound merge
   // window: a 0ms window dispatches every message immediately, which is the
   // one-turn-per-message behaviour these cases assert.
   cfg.mergeSilenceMs = 0;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "u",
-    savedAt: "",
-  };
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   return bridge;
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
 describe("busy-time delivery follows ui-conversation.busyEnter", () => {
@@ -149,7 +147,7 @@ describe("busy-time delivery follows ui-conversation.busyEnter", () => {
     const mock = makeMockAgent("wx-s1", "running");
     const bridge = makeBridge(mock, { value: { busyEnter: "steer" }, update: vi.fn() });
     await (bridge as unknown as { handleMessage(m: unknown): Promise<void> }).handleMessage(
-      wechatTextMessage("插话一下"),
+      dingtalkTextMessage("插话一下"),
     );
     expect(mock.steers.length).toBe(1);
     expect(mock.followups.length).toBe(0);
@@ -164,19 +162,19 @@ describe("busy-time delivery follows ui-conversation.busyEnter", () => {
       update: vi.fn(),
     });
     const harness = bridge as unknown as { handleMessage(m: unknown): Promise<void> };
-    await harness.handleMessage(wechatTextMessage("插话一下"));
+    await harness.handleMessage(dingtalkTextMessage("插话一下"));
     expect(mock.steers).toHaveLength(1);
     expect(mock.followups).toHaveLength(0);
-    await harness.handleMessage(wechatTextMessage("/status"));
-    expect(sendTextMessage.mock.calls.some((call) => /繁忙投递:.*steer/.test(String(call[1])))).toBe(true);
+    await harness.handleMessage(dingtalkTextMessage("/status"));
+    expect(sendTextMessage.mock.calls.some((call) => /繁忙投递:.*steer/.test(String(call[0])))).toBe(true);
 
     busyEnter = "queue";
     sendTextMessage.mockClear();
-    await harness.handleMessage(wechatTextMessage("排队一下"));
-    await harness.handleMessage(wechatTextMessage("/status"));
+    await harness.handleMessage(dingtalkTextMessage("排队一下"));
+    await harness.handleMessage(dingtalkTextMessage("/status"));
     expect(mock.followups).toHaveLength(1);
     expect(mock.steers).toHaveLength(1);
-    expect(sendTextMessage.mock.calls.some((call) => /繁忙投递:.*queue/.test(String(call[1])))).toBe(true);
+    expect(sendTextMessage.mock.calls.some((call) => /繁忙投递:.*queue/.test(String(call[0])))).toBe(true);
   });
 
   it("DSH 0.2 steer still queues ordinary messages while the agent is idle", async () => {
@@ -185,7 +183,7 @@ describe("busy-time delivery follows ui-conversation.busyEnter", () => {
       describe: () => [{ ns: "ui-conversation", value: { busyEnter: "steer" } }],
       update: vi.fn(),
     });
-    await (bridge as unknown as { handleMessage(m: unknown): Promise<void> }).handleMessage(wechatTextMessage("正常消息"));
+    await (bridge as unknown as { handleMessage(m: unknown): Promise<void> }).handleMessage(dingtalkTextMessage("正常消息"));
     expect(mock.followups).toHaveLength(1);
     expect(mock.steers).toHaveLength(0);
   });
@@ -194,7 +192,7 @@ describe("busy-time delivery follows ui-conversation.busyEnter", () => {
     const mock = makeMockAgent("wx-s1", "running");
     const bridge = makeBridge(mock, { value: { busyEnter: "queue" }, update: vi.fn() });
     await (bridge as unknown as { handleMessage(m: unknown): Promise<void> }).handleMessage(
-      wechatTextMessage("排队说话"),
+      dingtalkTextMessage("排队说话"),
     );
     expect(mock.followups.length).toBe(1);
     expect(mock.steers.length).toBe(0);
@@ -204,7 +202,7 @@ describe("busy-time delivery follows ui-conversation.busyEnter", () => {
     const mock = makeMockAgent("wx-s1", "idle");
     const bridge = makeBridge(mock, { value: { busyEnter: "steer" }, update: vi.fn() });
     await (bridge as unknown as { handleMessage(m: unknown): Promise<void> }).handleMessage(
-      wechatTextMessage("正常开新轮"),
+      dingtalkTextMessage("正常开新轮"),
     );
     expect(mock.followups.length).toBe(1);
     expect(mock.steers.length).toBe(0);
@@ -214,7 +212,7 @@ describe("busy-time delivery follows ui-conversation.busyEnter", () => {
     const mock = makeMockAgent("wx-s1", "running");
     const bridge = makeBridge(mock);
     await (bridge as unknown as { handleMessage(m: unknown): Promise<void> }).handleMessage(
-      wechatTextMessage("没有设置服务"),
+      dingtalkTextMessage("没有设置服务"),
     );
     expect(mock.followups.length).toBe(1);
     expect(mock.steers.length).toBe(0);
@@ -235,7 +233,7 @@ describe("/enter command handler", () => {
       handleEnterCommand(u: string, c: unknown): Promise<void>;
     }).handleEnterCommand("u1", { kind: "status" });
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("steer");
     expect(text).toContain("繁忙时投递");
   });
@@ -248,7 +246,7 @@ describe("/enter command handler", () => {
       handleEnterCommand(u: string, c: unknown): Promise<void>;
     }).handleEnterCommand("u1", { kind: "switch", target: "steer" });
     expect(update).toHaveBeenCalledWith("ui-conversation", { busyEnter: "steer" });
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("✅");
     expect(text).toContain("GUI 设置页同步可见");
   });
@@ -259,7 +257,7 @@ describe("/enter command handler", () => {
     await (bridge as unknown as {
       handleEnterCommand(u: string, c: unknown): Promise<void>;
     }).handleEnterCommand("u1", { kind: "switch", target: "queue" });
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("⚠️ 无法写入 DSH 设置");
   });
 });

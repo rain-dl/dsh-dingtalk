@@ -139,8 +139,9 @@ if (remoteTags) fail(`远端已存在 tag ${tag}`);
 
 // npm 上已存在同一版本时 publish 会 403 失败，且 Release 已经指向旧内容——
 // 此时唯一正确的做法是换版本号，而不是重打 tag。
-const published = tryRun(NPM, ["view", `dsh-wechat@${version}`, "version"]);
-if (published) fail(`npm 上已存在 dsh-wechat@${version}，请换一个版本号`);
+const packageName = JSON.parse(readFileSync(pkgPath, "utf-8")).name;
+const published = tryRun(NPM, ["view", `${packageName}@${version}`, "version"]);
+if (published) fail(`npm 上已存在 ${packageName}@${version}，请换一个版本号`);
 
 // ── CHANGELOG rewrite ───────────────────────────────────────────────────────
 

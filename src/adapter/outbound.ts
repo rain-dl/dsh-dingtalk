@@ -1,32 +1,27 @@
 /**
- * Outbound adapter: prepare agent output for WeChat delivery.
+ * Outbound text preparation for DingTalk.
  *
- * WeChat renders text sent by a bot differently from text typed by an
- * ordinary user, and it supports a subset of markdown. The reference
- * implementation is the official Tencent/openclaw-weixin channel, whose
- * `sendWeixinOutbound` runs every outbound body through
- * `StreamingMarkdownFilter`:
+ * DingTalk renders GitHub-flavoured markdown in AI cards and in
+ * `sampleMarkdown` robot messages, so the previous channel's markdown FILTER
+ * (which stripped syntax DingTalk could not render) is counter-productive here:
+ * it would delete formatting DingTalk shows natively, including the code
+ * fences and tables an agent answer usually relies on.
  *
- *   const f = new StreamingMarkdownFilter();
- *   const filteredText = f.feed(rawText) + f.flush();
- *
- * This module applies exactly that filter (see `./markdown-filter.js`), so the
- * bridge matches the official channel's rendering rather than guessing at it.
- * It is deliberately *not* a blanket markdown stripper: bold, links, H1-H4
- * headings, code fences, inline code and tables are rendered by WeChat and
- * therefore pass through untouched.
+ * What remains is a conservative normaliser: strip ANSI colour sequences (a
+ * TUI tool's output is noise inside a chat bubble), normalise line endings,
+ * and bound runs of blank lines so a card does not become one long gap.
  */
 
-import { filterMarkdown } from "./markdown-filter.js";
+/** ESC[…m and friends (CSI sequences) — never useful in a chat message. */
+const ANSI_ESCAPE = /\u001b\[[0-9;?]*[A-Za-z]/g;
 
-export { StreamingMarkdownFilter, filterMarkdown, containsCJK } from "./markdown-filter.js";
-
-/**
- * Prepare one outbound message body for WeChat.
- *
- * Mirrors the official channel's `feed(...) + flush()` pair, then trims the
- * result.
- */
-export function formatForWeChat(text: string): string {
-  return filterMarkdown(text).trim();
+/** Prepare one outbound message body for DingTalk delivery. */
+export function formatForDingTalk(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(ANSI_ESCAPE, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{4,}/g, "\n\n\n")
+    .trim();
 }

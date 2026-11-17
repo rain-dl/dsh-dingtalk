@@ -17,21 +17,27 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
 import { MAX_OUTBOUND_QUEUE, MAX_OUTBOUND_QUEUE_HARD, type UserState } from "../src/state.js";
 
 type AnyBridge = {
-  token: unknown;
-  tokenInvalid: boolean;
-  wechatMsgCount: number;
+  streamDown: boolean;
   outboundCache: Array<{ kind: string; text?: string }>;
   outboundSerial: Promise<void>;
   deliverOutbound(userId: string, item: { kind: "text"; text: string }): Promise<string>;
@@ -95,18 +101,13 @@ function makeBridge(agent: { agent: unknown; received: unknown[] }, loggedIn: bo
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   cfg.notifyTaskEvents = true;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   if (loggedIn) {
-    (bridge as unknown as { token: unknown }).token = {
-      baseUrl: "https://gw",
-      token: "t",
-      accountId: "b1",
-      userId: "u",
-      savedAt: "",
-    };
+    (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   }
   return { bridge, storageDir: dir };
 }
@@ -142,7 +143,6 @@ describe("cap-pressure force-send does not self-deadlock", () => {
     const anyBridge = bridge as unknown as AnyBridge;
 
     // A closed gateway window is what fills the queue; every direct send parks.
-    anyBridge.wechatMsgCount = 10;
     sendTextMessage.mockRejectedValue(
       Object.assign(new Error("rate limited"), { code: "MSG_LIMIT" }),
     );
@@ -171,7 +171,6 @@ describe("cap-pressure force-send does not self-deadlock", () => {
     const { bridge } = makeBridge(mock, true);
     const anyBridge = bridge as unknown as AnyBridge;
 
-    anyBridge.wechatMsgCount = 10;
     sendTextMessage.mockRejectedValue(
       Object.assign(new Error("rate limited"), { code: "MSG_LIMIT" }),
     );
@@ -185,7 +184,6 @@ describe("cap-pressure force-send does not self-deadlock", () => {
     // forever. (The flush itself stops at the 10-message budget window, so
     // "made progress" is the property under test, not "drained".)
     sendTextMessage.mockResolvedValue(undefined);
-    anyBridge.wechatMsgCount = 0;
     const before = anyBridge.outboundCache.length;
     const flush = await within(
       (bridge as unknown as { flushPending(u: string, o?: unknown): Promise<void> }).flushPending(
@@ -210,7 +208,6 @@ describe("hard ceiling bounds memory when the force-send cannot deliver", () => 
     const anyBridge = bridge as unknown as AnyBridge;
 
     // Nothing can leave: the window is closed AND every send fails.
-    anyBridge.wechatMsgCount = 10;
     sendTextMessage.mockRejectedValue(
       Object.assign(new Error("rate limited"), { code: "MSG_LIMIT" }),
     );
@@ -237,7 +234,7 @@ describe("cross-session completion notice is not suppressed forever while offlin
     sendTextMessage.mockResolvedValue(undefined);
   });
 
-  it("a completion during an outage does not block a later, deliverable one", async () => {
+  it("a completion during an outage is parked and delivered once on recovery", async () => {
     const mock = makeMockAgent("wx-s1");
     const { bridge } = makeBridge(mock, true);
     const anyBridge = bridge as unknown as AnyBridge;
@@ -247,7 +244,7 @@ describe("cross-session completion notice is not suppressed forever while offlin
     // resolution to consider it.
     bindUser(anyBridge.state, "sess-A");
     (anyBridge.state as unknown as { watchSession(u: string, s: string): void }).watchSession("u1", "sess-B");
-    anyBridge.tokenInvalid = true; // bot unreachable
+    anyBridge.streamDown = true; // bot unreachable
 
     // `handleSessionEvent` dedupes on `[sessionId, seq]`, so each event needs a
     // distinct seq or the second round would be swallowed as a replay.
@@ -267,16 +264,25 @@ describe("cross-session completion notice is not suppressed forever while offlin
     const duringOutage = sendTextMessage.mock.calls.length;
     expect(duringOutage).toBe(0);
 
-    // The bot recovers; the SAME session completes again.
-    anyBridge.tokenInvalid = false;
+    // Nothing was lost to the outage: the notice sits in the one FIFO.
+    const parked = anyBridge.outboundCache.some(
+      (i) => typeof i.text === "string" && i.text.includes("任务已完成"),
+    );
+    expect(parked).toBe(true);
+
+    // The Stream comes back: the recovery flush delivers the parked notice
+    // exactly once.
+    (anyBridge as unknown as { markStreamUp(): void }).markStreamUp();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(sendTextMessage.mock.calls.length).toBeGreaterThan(duringOutage);
+
+    // The SAME session completing again inside the dedupe window adds nothing:
+    // one outage, one notice.
+    const afterRecovery = sendTextMessage.mock.calls.length;
     anyBridge.handleSessionEvent("sess-B", completion("恢复后的结论"));
     anyBridge.handleSessionEvent("sess-B", turnEnd());
     await new Promise((r) => setTimeout(r, 150));
-
-    // The notice must be deliverable now. Before the fix the session had been
-    // marked "already notified" with no cleanup timer, so this was suppressed
-    // permanently.
-    expect(sendTextMessage.mock.calls.length).toBeGreaterThan(duringOutage);
+    expect(sendTextMessage.mock.calls.length).toBe(afterRecovery);
   });
 
   it("the same holds on the bound-session path (second user as recipient)", async () => {
@@ -294,7 +300,7 @@ describe("cross-session completion notice is not suppressed forever while offlin
     (anyBridge.state as unknown as { update(u: string, p: unknown): void }).update("u1", { sessionId: "sess-B" });
     anyBridge.state.ensureUser("u2", "C:\\work");
     (anyBridge.state as unknown as { watchSession(u: string, s: string): void }).watchSession("u2", "sess-B");
-    anyBridge.tokenInvalid = true;
+    anyBridge.streamDown = true;
 
     let seq = 0;
     const completion = (text: string) => ({
@@ -311,7 +317,7 @@ describe("cross-session completion notice is not suppressed forever while offlin
     const duringOutage = sendTextMessage.mock.calls.length;
     expect(duringOutage).toBe(0);
 
-    anyBridge.tokenInvalid = false;
+    anyBridge.streamDown = false;
     anyBridge.handleSessionEvent("sess-B", completion("恢复"));
     anyBridge.handleSessionEvent("sess-B", turnEnd());
     await new Promise((r) => setTimeout(r, 150));

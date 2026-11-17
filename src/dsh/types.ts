@@ -49,7 +49,7 @@ export interface ToolResultData {
 
 /**
  * Message source: `{ kind: 'user' }` (identical to GUI chat-box messages)
- * or `{ kind: 'plugin', plugin }` for synthetic context. WeChat user
+ * or `{ kind: 'plugin', plugin }` for synthetic context. DingTalk user
  * messages use 'user' so the GUI renders them as ordinary user messages.
  */
 export type UserMessageSource = { kind: "user" } | { kind: "plugin"; plugin: string };
@@ -88,7 +88,7 @@ export interface AgentSession {
   /**
    * Durable creation metadata: the recorded agent preset, if any, and the
    * working directory the session was created with (`SessionHeader.cwd`).
-   * `cwd` is what the `send_wechat` file bound is evaluated against, so the
+   * `cwd` is what the `send_dingtalk` file bound is evaluated against, so the
    * field is declared here rather than reached for through a cast.
    */
   header?: { id?: string; agentPreset?: string; cwd?: string };
@@ -248,9 +248,9 @@ export interface UserQuestionProvider {
 // (`key: 'plan'`), goal (`key: 'goal'`), and any future mode any third-
 // party plugin registers. The registry exposes a generic read face
 // `snapshot(session)` returning `Record<string, unknown>` over every key
-// that was registered for this session — WeChat's `/status` consumes
+// that was registered for this session — DingTalk's `/status` consumes
 // this surface exactly once and renders the whole map, so a profile that
-// adds new plugins automatically lights up new rows in WeChat with no
+// adds new plugins automatically lights up new rows in DingTalk with no
 // bridge change.
 
 /**
@@ -373,7 +373,7 @@ export interface ModelSelectionView {
  * `model/selection` the following request should use, `lastUsed` is the
  * selection consumed by the latest recorded request. This is the same
  * pair the GUI model picker and `session.selectModel` operate on, so
- * reading it keeps WeChat on the host-owned selection instead of
+ * reading it keeps DingTalk on the host-owned selection instead of
  * inventing a second one. Returns `undefined` for absent/malformed
  * values; callers fall back to the session request header, the agent
  * options, or the deployment default.

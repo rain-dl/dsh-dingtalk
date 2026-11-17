@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -14,16 +15,23 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 /** A mock live agent that records followup messages. */
 function makeMockAgent(id: string) {
@@ -54,27 +62,23 @@ function makeBridge(agent: { agent: unknown; received: unknown[] }) {
     get: (name: string) => (name === "agents" ? agentsService : undefined),
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   // Merge window off (0ms): this chain must stay observable per message — the
   // merge window has its own suite (tests/merge-window.test.ts).
   cfg.mergeSilenceMs = 0;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://gw", token: "t", accountId: "b1", userId: "u", savedAt: "" };
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   return bridge;
 }
 
-function wechatTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "ctx-token",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+function dingtalkTextMessage(text: string) {
+  return inboundText(text);
 }
 
 describe("WeChat → agent forwarding chain", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
   let mock: ReturnType<typeof makeMockAgent>;
 
   beforeEach(() => {
@@ -85,7 +89,7 @@ describe("WeChat → agent forwarding chain", () => {
 
   it("user message is forwarded as a kind-'user' followup", async () => {
     const anyBridge = bridge as unknown as { handleMessage(m: unknown): Promise<void> };
-    await anyBridge.handleMessage(wechatTextMessage("帮我看看这个项目"));
+    await anyBridge.handleMessage(dingtalkTextMessage("帮我看看这个项目"));
     expect(mock.received.length).toBe(1);
     const sent = mock.received[0]!;
     expect(sent.source).toEqual({ kind: "user" });
@@ -115,8 +119,7 @@ describe("WeChat → agent forwarding chain", () => {
     await new Promise((r) => setImmediate(r));
 
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [to, text] = sendTextMessage.mock.calls[0]! as [string, string];
-    expect(to).toBe("u1");
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("你好，这是回复");
   });
 
@@ -167,21 +170,16 @@ describe("WeChat → agent forwarding chain", () => {
     anyBridge.handleSessionEvent("wx-s1", { type: "turn/end", seq: 9, time: Date.now(), data: { turn: 1, reason: "success" } });
     await new Promise((r) => setImmediate(r));
     expect(sendTextMessage).toHaveBeenCalledTimes(1);
-    const [, text] = sendTextMessage.mock.calls[0]! as [string, string];
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
     expect(text).toContain("最终回复");
   });
 
   it("ignores inbound from a second WeChat user (single-user peer)", async () => {
     const anyBridge = bridge as unknown as { handleMessage(m: unknown): Promise<void> };
-    await anyBridge.handleMessage(wechatTextMessage("先到先得"));
+    await anyBridge.handleMessage(dingtalkTextMessage("先到先得"));
     expect(mock.received.length).toBe(1);
 
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u2",
-      context_token: "other",
-      item_list: [{ type: 1, text_item: { text: "第二个人" } }],
-    });
+    await anyBridge.handleMessage(inboundText("第二个人", { senderId: "u2" }));
     expect(mock.received.length).toBe(1);
   });
 });

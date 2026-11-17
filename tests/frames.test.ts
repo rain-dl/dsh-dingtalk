@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { inboundAttachment, inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -12,28 +13,36 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
 
 function makeBridge() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-frame-"));
   const ctx = { get: () => undefined, on: () => () => {} };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   // Seed one bound user + token/context so sendReply paths work.
   const store = (bridge as unknown as { state: { ensureUser(u: string, c: string): unknown } }).state;
   store.ensureUser("u1", "C:\\work");
   (bridge as unknown as { state: { update(u: string, p: unknown): void } }).state.update("u1", { sessionId: "wx-1" });
-  (bridge as unknown as { token: unknown }).token = { baseUrl: "https://x", token: "t" };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   return bridge;
 }
 
@@ -59,7 +68,7 @@ function questionFrame(rpcId: string) {
   };
 }
 
-function captureApprovalOutcomes(bridge: WeChatDSHBridge): Array<"allowed-once" | "rejected"> {
+function captureApprovalOutcomes(bridge: DingTalkDSHBridge): Array<"allowed-once" | "rejected"> {
   const anyBridge = bridge as unknown as {
     pendingApprovals: Map<string, Array<{ settleWechat: ((o: "allowed-once" | "rejected") => void) | null }>>;
   };
@@ -70,7 +79,7 @@ function captureApprovalOutcomes(bridge: WeChatDSHBridge): Array<"allowed-once" 
   return outcomes;
 }
 
-function captureQuestionAnswers(bridge: WeChatDSHBridge): unknown[] {
+function captureQuestionAnswers(bridge: DingTalkDSHBridge): unknown[] {
   const anyBridge = bridge as unknown as {
     pendingQuestions: Map<string, Array<{
       settleWechat: ((a: unknown) => void) | null;
@@ -88,7 +97,7 @@ function captureQuestionAnswers(bridge: WeChatDSHBridge): unknown[] {
 }
 
 describe("frame-driven approval cards", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -155,7 +164,7 @@ describe("frame-driven approval cards", () => {
 
   it("approval/requested still registers when bot token is missing, and does not park the card", () => {
     const loggedOut = makeBridge();
-    (loggedOut as unknown as { token: unknown }).token = null;
+    (loggedOut as unknown as { credentials: unknown }).credentials = null;
     const anyBridge = loggedOut as unknown as {
       handleMuxFrame(f: unknown): void;
       pendingApprovals: unknown[];
@@ -182,7 +191,7 @@ describe("frame-driven approval cards", () => {
 });
 
 describe("frame-driven question cards", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -220,16 +229,11 @@ describe("frame-driven question cards", () => {
 
 /** A bare user text message, mirroring forwarding.test.ts's helper. */
 function userTextMessage(text: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text);
 }
 
 describe("card-bypass for slash commands", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -276,7 +280,7 @@ describe("card-bypass for slash commands", () => {
     sendTextMessage.mockClear();
     await anyBridge.handleMessage(userTextMessage("/status"));
     expect(sendTextMessage).toHaveBeenCalled();
-    const statusText = sendTextMessage.mock.calls.map((c) => String(c[1])).join("\n");
+    const statusText = sendTextMessage.mock.calls.map((c) => String(c[0])).join("\n");
     expect(statusText).toContain("🔴 • 待处理(当前): 1 张提问卡");
     expect(anyBridge.pendingQuestions.get("u1")?.length).toBe(1);
   });
@@ -290,7 +294,7 @@ describe("card-bypass for slash commands", () => {
     anyBridge.handleMuxFrame(approvalFrame("a-rpc", "a-id", "pwsh"));
     sendTextMessage.mockClear();
     await anyBridge.handleMessage(userTextMessage("/status"));
-    const statusText = sendTextMessage.mock.calls.map((c) => String(c[1])).join("\n");
+    const statusText = sendTextMessage.mock.calls.map((c) => String(c[0])).join("\n");
     expect(statusText).toContain("🔴 • 待处理(当前): 1 张提问卡 · 1 张权限卡");
   });
 
@@ -303,7 +307,7 @@ describe("card-bypass for slash commands", () => {
     anyBridge.handleMuxFrame(questionFrame("q-rpc"));
     sendTextMessage.mockClear();
     await anyBridge.handleMessage(userTextMessage("/history"));
-    const texts = sendTextMessage.mock.calls.map((c) => String(c[1]));
+    const texts = sendTextMessage.mock.calls.map((c) => String(c[0]));
     expect(texts.some((t) => t.includes("暂无历史消息") || t.includes("最近"))).toBe(true);
     expect(texts.some((t) => t.includes("待处理卡片"))).toBe(true);
     expect(texts.some((t) => t.includes("Continue?"))).toBe(true);
@@ -319,7 +323,7 @@ describe("card-bypass for slash commands", () => {
     anyBridge.handleMuxFrame(approvalFrame("a-rpc", "a-id", "pwsh"));
     sendTextMessage.mockClear();
     await anyBridge.handleMessage(userTextMessage("/history"));
-    const texts = sendTextMessage.mock.calls.map((c) => String(c[1]));
+    const texts = sendTextMessage.mock.calls.map((c) => String(c[0]));
     expect(texts.some((t) => t.includes("需要权限确认") || t.includes("pwsh"))).toBe(true);
     expect(anyBridge.pendingApprovals.get("u1")?.length).toBe(1);
   });
@@ -396,12 +400,7 @@ describe("card-bypass for slash commands", () => {
       handleMessage(m: unknown): Promise<void>;
     };
     anyBridge.handleMuxFrame(questionFrame("q-rpc"));
-    await anyBridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "tok",
-      item_list: [{ type: 2 /* IMAGE — extractText skips non-text */ }],
-    });
+    await anyBridge.handleMessage(inboundAttachment("image"));
     // Empty text + pending question → hint message, no card answer.
     expect(sendTextMessage).toHaveBeenCalled();
     const pending = (bridge as unknown as { pendingQuestions: Map<string, unknown[]> }).pendingQuestions;
@@ -410,7 +409,7 @@ describe("card-bypass for slash commands", () => {
 });
 
 describe("waterfall race: WeChat vs GUI", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -420,9 +419,10 @@ describe("waterfall race: WeChat vs GUI", () => {
   it("no WeChat peer immediately next()s", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-empty-"));
     const ctx = { get: () => undefined, on: () => () => {} };
-    const cfg = defaultConfig();
+const cfg = defaultConfig();
+    cfg.cardStreaming = false;
     cfg.storageDir = dir;
-    const empty = new WeChatDSHBridge(ctx, cfg);
+    const empty = new DingTalkDSHBridge(ctx, cfg);
     const next = vi.fn().mockResolvedValue("unavailable");
     const outcome = await empty.answerApprovalRequest(
       { agent: { id: "orphan" }, toolName: "pwsh" },
@@ -593,7 +593,7 @@ describe("waterfall race: WeChat vs GUI", () => {
 });
 
 describe("WeChat-answer receipts", () => {
-  let bridge: WeChatDSHBridge;
+  let bridge: DingTalkDSHBridge;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -610,7 +610,7 @@ describe("WeChat-answer receipts", () => {
   }
 
   function sentTexts(): string[] {
-    return sendTextMessage.mock.calls.map((c) => String(c[1]));
+    return sendTextMessage.mock.calls.map((c) => String(c[0]));
   }
 
   it("replying 1 to an approval card confirms it with the card's P number", async () => {
@@ -696,4 +696,3 @@ describe("WeChat-answer receipts", () => {
     expect(texts.some((t) => t.includes("已回复提问卡"))).toBe(false);
   });
 });
-

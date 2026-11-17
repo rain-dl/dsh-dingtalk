@@ -112,7 +112,7 @@ function maskBearerTokens(text: string): string {
  * text is masked on the way into a notification and again when the
  * notification is flushed from a hold.
  *
- * @param text - text about to leave for WeChat (an error, an excerpt, a
+ * @param text - text about to leave for DingTalk (an error, an excerpt, a
  *   telemetry line) — never a normal agent reply.
  * @returns the same text with every detected secret replaced by `***`.
  */
@@ -152,15 +152,15 @@ function applyRules(text: string, rules: readonly RegExp[]): string {
 }
 
 /**
- * Mask a WeChat user id for a LOG LINE.
+ * Mask a DingTalk user id for a LOG LINE.
  *
  * Logs are the one artifact that routinely leaves the machine (bug reports,
- * CI transcripts, pasted terminal output), and a WeChat user id is a stable
+ * CI transcripts, pasted terminal output), and a DingTalk user id is a stable
  * handle on a real person. The short head/tail are kept so an operator can
  * still correlate two lines about the same sender, and a very short id is
  * masked whole (there is nothing to keep that would not identify it).
  *
- * NOT used for text sent back to WeChat: the bound peer sees their own id in
+ * NOT used for text sent back to DingTalk: the bound peer sees their own id in
  * `/status` on purpose (S3 — the owner must never have to guess it), and an
  * id must not be masked inside a message the user is supposed to read.
  */

@@ -22,6 +22,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -29,17 +30,24 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { defaultConfig } from "../src/config.js";
 import { isBypassSlashCommand, parseFlushCommand } from "../src/bridge/slash.js";
-import { MessageType } from "../src/weixin/types.js";
 
 /**
  * Every bridge built by a case is stopped in `afterEach`: a hold left armed
@@ -77,18 +85,19 @@ function makeBridge(patch: Record<string, unknown> = {}) {
     },
     on: () => () => {},
   };
-  const cfg = defaultConfig();
+const cfg = defaultConfig();
+  cfg.cardStreaming = false;
   cfg.storageDir = dir;
   cfg.workSteps = "minimal";
   cfg.finalOnlyIdleMs = IDLE_MS;
   cfg.finalOnlyCeilingMs = 60_000;
   Object.assign(cfg, patch);
-  const bridge = new WeChatDSHBridge(ctx, cfg);
+  const bridge = new DingTalkDSHBridge(ctx, cfg);
   const state: any = (bridge as any).state;
   state.ensureUser("u1", "C:\\work");
   state.update("u1", { sessionId: "sess-A" });
   state.watchSession("u1", "sess-B");
-  (bridge as any).token = { baseUrl: "https://x", token: "t" };
+  (bridge as any).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   (bridge as any).ops.readSessionTitle = async (id: string) =>
     id === "sess-A" ? "当前会话" : "后台任务";
   live.push(bridge);
@@ -126,7 +135,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const flushTicks = () => new Promise<void>((r) => setImmediate(r));
 
 function texts(): string[] {
-  return sendTextMessage.mock.calls.map((c: any) => c[1] as string);
+  return sendTextMessage.mock.calls.map((c: any) => c[0] as string);
 }
 
 beforeEach(() => {
@@ -279,12 +288,7 @@ describe("极简模式: /flush escape hatch", () => {
     goalRound(bridge, 1, "立即取回我");
     await flushTicks();
     expect(texts()).toHaveLength(0);
-    await bridge.handleMessage({
-      message_type: MessageType.USER,
-      from_user_id: "u1",
-      context_token: "ct",
-      item_list: [{ type: 1, text_item: { text: "/flush" } }],
-    } as any);
+    await bridge.handleMessage(inboundText("/flush") as any);
     await flushTicks();
     await sleep(10);
     expect(texts().some((t) => t.includes("立即取回我"))).toBe(true);

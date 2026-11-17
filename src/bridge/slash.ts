@@ -1,8 +1,8 @@
 /**
- * WeChat slash-command parsers.
+ * DingTalk slash-command parsers.
  *
- * Ported and trimmed from wechat-opencode (MIT) —
- * https://github.com/pan17/wechat-opencode (src/adapter/workspace-cmd.ts).
+ * Ported and trimmed from dsh-wechat (MIT) —
+ * https://github.com/pan17/dsh-wechat (src/adapter/workspace-cmd.ts).
  * Only the commands the DSH bridge handles itself are kept: DSH owns
  * workspace/session/agent/model management in its GUI, so those commands
  * are intentionally absent here.
@@ -10,7 +10,7 @@
  * This module also owns the two `/help` renderers (`formatHelp` and
  * `helpTopicBlock`). Their wording is NOT written here — it comes from
  * `src/help-catalog.ts`, the same catalog the settings page renders, so the
- * WeChat reply and the GUI panel can never disagree.
+ * DingTalk reply and the GUI panel can never disagree.
  */
 
 import { findHelpEntry, helpCatalog, shortestSpelling } from "../help-catalog.js";
@@ -192,7 +192,7 @@ export function parseMediaCommand(text: string): MediaCommand | null {
 }
 
 /**
- * Parse `/surface` (alias `/wxprompt`) — query or toggle the WeChat
+ * Parse `/surface` (alias `/wxprompt`) — query or toggle the DingTalk
  * surface-prompt injection. Bare command defaults to status. The prompt
  * text itself is edited from the settings page, not this command.
  */
@@ -279,8 +279,8 @@ export function parseNotifyCommand(text: string): NotifyCommand | null {
 }
 
 /**
- * Parse `/next` — the explicit continuation for outbound messages cached by
- * the WeChat per-window send limit (the limit notices tell the user to send
+ * Parse `/next` — the explicit continuation for outbound messages parked by
+ * a failed or rate-limited send (the notices tell the user to send
  * this). Any ordinary user message also auto-flushes the cache, but `/next`
  * is recognized so it is not mistaken for an unknown command and forwarded.
  */
@@ -309,7 +309,7 @@ export function parseRejectQuestionCommand(text: string): RejectQuestionCommand 
 
 /**
  * Parse a `P{n}=…` / `P{n}:…` / `P{n}-…` prefix that addresses one pending
- * card by its WeChat number. Used so a lone cross-session card cannot
+ * card by its DingTalk number. Used so a lone cross-session card cannot
  * swallow a bare reply meant for the current session, and so `P1=/rq`
  * closes that card instead of being forwarded as chat.
  */
@@ -702,7 +702,7 @@ export function commandUsageHint(text: string): string | null {
  * with `ctx.commands.find(agent, name)` before deciding whether to
  * dispatch natively or fall through to forwarding.
  *
- * @param text The raw inbound WeChat text (untrimmed — leading whitespace
+ * @param text The raw inbound DingTalk text (untrimmed — leading whitespace
  *   is rejected so an accidental " /plan off" never matches).
  * @returns The lowercase command name, or `null` if the line is not a
  *   recognized native-command shape.
@@ -747,8 +747,8 @@ export function parseCommandName(text: string): string | null {
  * Rows shown by a numbered list command (`/s list`, `/workspace list`)
  * when the caller does not ask for more. `all` (or an explicit larger
  * number) lifts the window; the default is deliberately small because
- * WeChat splits a long reply into 4000-char messages and only 10 of
- * those fit in one gateway window.
+ * DingTalk delivers a long reply as separate 4000-char chunks, and every
+ * chunk is its own visible message.
  */
 export const LIST_DEFAULT = 20;
 
@@ -1122,7 +1122,7 @@ export function parseEnterCommand(text: string): EnterCommand | null {
  * Rows `/history` prints when the caller does not ask for more.
  *
  * Smaller than {@link LIST_DEFAULT} on purpose: `/history` answers "what did we
- * just say", and five turns is roughly one screen of WeChat. The window can be
+ * just say", and five turns is roughly one screen of DingTalk. The window can be
  * lifted with `list <数量>` / `list all`, exactly like `/fork list`.
  */
 export const HISTORY_DEFAULT = 5;
@@ -1151,9 +1151,9 @@ export type HistoryCommand =
 // ─── /at: reference another session or a file ───────────────────────────────
 
 /**
- * `/at` (引用) — the WeChat stand-in for the GUI composer's `@` completion.
+ * `/at` (引用) — the DingTalk stand-in for the GUI composer's `@` completion.
  *
- * WeChat has no composer attachment surface, so a reference cannot be
+ * DingTalk has no composer attachment surface, so a reference cannot be
  * inserted at a caret. Instead `/at` STAGES a reference and the next message
  * delivered to the agent carries it: the model then sees the same tokens the
  * GUI would have produced (`@[标题](dsh-session:…)` for a session, `@path` /
@@ -1244,7 +1244,7 @@ export function parseHistoryCommand(text: string): HistoryCommand | null {
  *   /fork                      → 同 `/fork list`
  *   /fork list [all|<数量>]    → 轮次列表（默认 20 行，并显示「共 N 轮」「显示 20/37」）
  *   /fork show <编号>          → 第 N 轮的完整提问与完整回复
- *   /fork switch <编号>        → 从第 N 轮末尾分叉，并把微信绑定切到新会话
+ *   /fork switch <编号>        → 从第 N 轮末尾分叉，并把钉钉绑定切到新会话
  *
  * `list` 的窗口语法与 `/s list`、`/workspace list` 完全一致（同一个
  * {@link parseListLimit}），所以 `all` / 数字 / `all 5` 的行为逐字相同。详情因此
@@ -1291,7 +1291,7 @@ export function isForkCommandAttempt(text: string): boolean {
 }
 
 /**
- * The turn fields the WeChat renderers read.
+ * The turn fields the DingTalk renderers read.
  *
  * Structural subset of `SessionTurn` (`src/dsh/ops.ts`) so this module keeps
  * its single dependency (the help catalog) and stays trivially unit-testable.
@@ -1309,7 +1309,7 @@ export interface TurnView {
   replyTime?: number;
 }
 
-/** Prompt preview budget: one WeChat line next to the row number and emoji. */
+/** Prompt preview budget: one DingTalk line next to the row number and emoji. */
 const TURN_PROMPT_PREVIEW = 30;
 /** Reply preview budget: a bit more than the prompt, the reply carries the answer. */
 const TURN_REPLY_PREVIEW = 50;
@@ -1317,7 +1317,7 @@ const TURN_REPLY_PREVIEW = 50;
 /**
  * Collapse one message body to a single-line preview, mirroring the GUI
  * rail's `preview()` normalization (whitespace collapsed, ellipsis when
- * clipped) at a budget sized for a WeChat bubble rather than a rail card.
+ * clipped) at a budget sized for a DingTalk bubble rather than a rail card.
  */
 function turnPreview(text: string, limit: number): string {
   const normalized = text.replace(/\s+/g, " ").trim();
@@ -1370,11 +1370,11 @@ function turnRow(index: number, turn: TurnView): string {
 /**
  * Separator between the blocks of a turn list.
  *
- * A BLANK line, never a single `\n`. WeChat markdown-renders a bot message as
+ * A BLANK line, never a single `\n`. DingTalk markdown-renders a bot message as
  * soon as it contains any markdown at all — one `**bold**`, one table or one
  * inline code span in the agent's reply is enough — and in that mode a single
  * newline is a SOFT break, rendered as a space. That welded `🤖 助手` onto the
- * reply, and `看全文: …` onto the reply's last line, on desktop WeChat (the
+ * reply, and `看全文: …` onto the reply's last line, on desktop DingTalk (the
  * mobile client reflows the same way; it just wraps at a different width). A
  * blank line is a paragraph break under BOTH renderers, so the layout survives
  * whether or not the message happens to trip the markdown path.
@@ -1699,7 +1699,7 @@ export const LOCAL_COMMAND_NAMES: ReadonlySet<string> = new Set([
 /**
  * Terminal display width of one code point: 2 for full-width CJK, 1 otherwise.
  *
- * Used to align the help tables. WeChat renders a fenced block in a monospace
+ * Used to align the help tables. DingTalk renders a fenced block in a monospace
  * box, where a CJK glyph occupies exactly two ASCII columns — padding by
  * `String.length` would leave the columns visibly ragged.
  */
@@ -1739,7 +1739,7 @@ function padTo(text: string, width: number): string {
 /**
  * Render `[head, note]` pairs as an aligned monospace table inside a fence.
  *
- * Why a fence instead of a Markdown list: a WeChat bubble does not scroll
+ * Why a fence instead of a Markdown list: a DingTalk bubble does not scroll
  * horizontally, so a long `- `/s switch 3` — …` line WRAPS, and the wrap lands
  * in the middle of the backticked command (`…（编号看 /` + `s list）`), which
  * turns one copy-pasteable line into two broken halves. A fenced block renders
@@ -1778,7 +1778,7 @@ export function formatHelp(
     native.push([`/${cmd.name}${hint}`, desc]);
   }
   const lines: string[] = [
-    "# DSH 微信助手 · 指令帮助",
+    "# DSH 钉钉助手 · 指令帮助",
     "",
     "查看某条命令的例子：`/help s`、`/help workspace`",
     "",
@@ -1800,10 +1800,10 @@ export function formatHelp(
 }
 
 /**
- * One command's full example list, for WeChat `/help <命令>`.
+ * One command's full example list, for DingTalk `/help <命令>`.
  *
  * Every example the settings panel shows is listed here too, in the same order
- * and with the same `note` — so a user who reads `/help s` in WeChat sees
+ * and with the same `note` — so a user who reads `/help s` in DingTalk sees
  * exactly what the panel's `/session` row expands to.
  *
  * @param topic Command name or any alias, with or without the leading slash.
@@ -1826,7 +1826,7 @@ export function helpTopicBlock(topic: string): string | null {
 }
 
 /**
- * Render one projection value into a WeChat-bounded one-liner.
+ * Render one projection value into a DingTalk-bounded one-liner.
  *
  * The `ctx.sessionProjections.snapshot(session).values` map is
  * `Record<string, unknown>` — the bridge does not (and intentionally
@@ -1838,7 +1838,7 @@ export function helpTopicBlock(topic: string): string | null {
  * - `function` / `symbol` → `undefined` (skip — never legitimate value).
  * - everything else (objects, arrays) → `JSON.stringify(v)` in compact
  *   form. If the result is longer than 120 code units, truncate to 117
- *   and append `…` — WeChat per-message cap is 4 KB but a single
+ *   and append `…` — DingTalk per-message cap is 4 KB but a single
  *   projection line should stay readable on phone screens.
  * - circular references / BigInt / values JSON cannot serialize →
  *   `undefined`; the caller skips the key and logs once. We never
@@ -1847,14 +1847,14 @@ export function helpTopicBlock(topic: string): string | null {
  * Pure function — no I/O, no side effects, fully testable.
  *
  * @param v The projection's view output (schema-validated host side).
- * @returns A WeChat-ready one-liner, or `undefined` to drop the row.
+ * @returns A DingTalk-ready one-liner, or `undefined` to drop the row.
  */
 export function renderProjectionValue(v: unknown): string | undefined {
   if (v === null) return "null";
   if (v === undefined) return "undefined";
   const t = typeof v;
   if (t === "string" || t === "number" || t === "boolean" || t === "bigint") {
-    return truncateForWeChat(String(v));
+    return truncateForDingTalk(String(v));
   }
   if (t === "function" || t === "symbol") return undefined;
   let s: string;
@@ -1866,11 +1866,11 @@ export function renderProjectionValue(v: unknown): string | undefined {
   }
   // JSON.stringify never returns undefined for object/array inputs.
   if (s === undefined) return undefined;
-  return truncateForWeChat(s);
+  return truncateForDingTalk(s);
 }
 
 /** Cap a string at the given limit, append `…` if over. */
-function truncateForWeChat(s: string, limit = 120): string {
+function truncateForDingTalk(s: string, limit = 120): string {
   if (s.length <= limit) return s;
   let end = limit - 3;
   // Do not split a UTF-16 surrogate pair — iLink rejects lone surrogates
@@ -1885,7 +1885,7 @@ function truncateForWeChat(s: string, limit = 120): string {
 // ─── Smart projection renderers ──────────────────────────────────────────
 //
 // Each renderer turns one host-side projection's `view` shape into a
-// WeChat-friendly, human-readable string (or returns `undefined` to
+// DingTalk-friendly, human-readable string (or returns `undefined` to
 // signal "shape unrecognised — fall back to generic JSON"). Each one
 // is a pure pure-function and fully testable in isolation.
 //
@@ -2002,7 +2002,7 @@ function renderGoalProjection(v: unknown): string | undefined {
   if (!phase) return undefined;
   const rounds = `${num(v.roundsStarted) ?? 0}/${num(goal.maxGoalRounds) ?? "?"}`;
   const obj = str(goal.objective);
-  const objSuffix = obj ? truncateForWeChat(obj, 40) : "（无目标）";
+  const objSuffix = obj ? truncateForDingTalk(obj, 40) : "（无目标）";
   if (phase === "blocked") {
     const reason = isObj(goal.blockedReason) ? goal.blockedReason : undefined;
     const code = reason ? str(reason.code) : undefined;
@@ -2146,7 +2146,7 @@ function renderImageLimitsProjection(v: unknown): string | undefined {
 
 /**
  * Map of known DSH projection keys → smart renderer.
- * Each renderer returns a WeChat-ready string (possibly multi-line) or
+ * Each renderer returns a DingTalk-ready string (possibly multi-line) or
  * `undefined` when the value's shape is unrecognised. Renderers are
  * pure, isolated, fully tested.
  */
@@ -2218,7 +2218,7 @@ export function renderProjectionSection(
       const out = fn ? fn(value) : renderProjectionValue(value);
       rendered = out === undefined ? renderProjectionValue(value) : out;
     } catch (err) {
-      console.warn(`[dsh-wechat] projection ${key} renderer failed: ${String(err)}`);
+      console.warn(`[dsh-dingtalk] projection ${key} renderer failed: ${String(err)}`);
       rendered = renderProjectionValue(value);
     }
 
@@ -2262,7 +2262,7 @@ export function renderProjectionSection(
 //
 // Naming: the banner is `[后台任务]`, matching what the rows inside actually
 // are. It was briefly `[后台会话]`, which described the *scope* (this session)
-// rather than the *content* (background jobs) and read as if other WeChat
+// rather than the *content* (background jobs) and read as if other DingTalk
 // sessions were listed there.
 
 /**
@@ -2342,12 +2342,12 @@ export function renderBackgroundJobsSection(
 
   for (const job of running.slice(0, BACKGROUND_JOB_DETAIL_MAX)) {
     const kind = job.kind.trim() || "job";
-    const label = truncateForWeChat(job.label.trim() || job.id, 60);
+    const label = truncateForDingTalk(job.label.trim() || job.id, 60);
     const age = job.startedAt === undefined ? "" : `（已运行 ${formatJobAge(now - job.startedAt)}）`;
     const progress = job.progress?.trim()
-      ? ` · ${truncateForWeChat(job.progress.trim(), 40)}`
+      ? ` · ${truncateForDingTalk(job.progress.trim(), 40)}`
       : "";
-    out.push(`    ▶ ${truncateForWeChat(`${kind} · ${label}`, 120)}${age}${progress}`.slice(0, 400));
+    out.push(`    ▶ ${truncateForDingTalk(`${kind} · ${label}`, 120)}${age}${progress}`.slice(0, 400));
   }
 
   const hidden = running.length - BACKGROUND_JOB_DETAIL_MAX;

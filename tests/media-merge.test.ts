@@ -22,6 +22,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { inboundAttachment, inboundText } from "./helpers/dingtalk.js";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -29,30 +30,45 @@ import fs from "node:fs";
 const sendTextMessage = vi.fn().mockResolvedValue(undefined);
 const sendMediaMessage = vi.fn().mockResolvedValue(undefined);
 
-vi.mock("../src/weixin/send.js", () => ({
+vi.mock("../src/dingtalk/send.js", () => ({
   sendTextMessage: (...args: unknown[]) => sendTextMessage(...args),
   sendMediaMessage: (...args: unknown[]) => sendMediaMessage(...args),
   splitText: (text: string, maxLen: number) =>
     text.length <= maxLen ? [text] : [text.slice(0, maxLen), text.slice(maxLen)],
 }));
 
-// The CDN is the one thing a unit test must not touch: both helpers are
-// replaced with a fixed PNG-shaped payload and a pass-through "decrypt".
+// DingTalk's download boundary is the one thing a unit test must not touch:
+// the bytes come from here, everything downstream runs for real.
 const downloadAndDecrypt = vi.fn(async () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]));
-vi.mock("../src/weixin/media.js", async (importOriginal) => {
-  const original = await importOriginal<typeof import("../src/weixin/media.js")>();
+vi.mock("../src/dingtalk/media.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../src/dingtalk/media.js")>();
   return {
     ...original,
-    parseAesKey: () => Buffer.alloc(16),
-    downloadAndDecrypt: (...args: unknown[]) => downloadAndDecrypt(...args as []),
+    downloadAttachment: async (
+      _api: unknown,
+      _credentials: unknown,
+      attachment: { kind: "image" | "file" | "video" | "audio"; fileName?: string },
+    ) => ({
+      bytes: await downloadAndDecrypt(),
+      fileName: attachment.fileName ?? "upload.bin",
+      mimeType: "application/octet-stream",
+      kind: attachment.kind,
+    }),
   };
 });
 
-import { WeChatDSHBridge } from "../src/bridge/bridge.js";
+// The bridge builds its DingTalk API client in the constructor; stubbing the
+// factory keeps the turn reaction and the AI card off the network.
+vi.mock("../src/dingtalk/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/dingtalk/api.js")>();
+  const { fakeDingTalkApi } = await import("./helpers/dingtalk.js");
+  return { ...actual, createDingTalkApi: () => fakeDingTalkApi };
+});
+
+import { DingTalkDSHBridge } from "../src/bridge/bridge.js";
 import { ConfigStore } from "../src/config-store.js";
 import { defaultConfig } from "../src/config.js";
-import { MessageType } from "../src/weixin/types.js";
-import { isHoldableMediaItem } from "../src/adapter/inbound.js";
+import { isHoldableAttachment } from "../src/adapter/inbound.js";
 import {
   formatHelp,
   isBypassSlashCommand,
@@ -108,80 +124,42 @@ function makeBridge(patch: Patch = {}) {
     list: () => [...liveAgents.values()],
   };
   const cfg = {
-    ...defaultConfig(),
+    ...defaultConfig(), cardStreaming: false,
     storageDir: dir,
     // Typing merge stays OFF unless a case asks for it: these cases are about
     // the attachment hold, and an armed silence window would only add noise.
     mergeEnabled: false,
     ...patch,
   };
-  const bridge = new WeChatDSHBridge(
+  const bridge = new DingTalkDSHBridge(
     { get: (name: string) => (name === "agents" ? agentsService : undefined), on: () => () => {} },
     cfg,
   );
-  (bridge as unknown as { token: unknown }).token = {
-    baseUrl: "https://gw",
-    token: "t",
-    accountId: "b1",
-    userId: "bot",
-    savedAt: "",
-  };
+  (bridge as unknown as { credentials: unknown }).credentials = { clientId: "ding-client", clientSecret: "ding-secret", robotCode: "ding-robot", cardTemplateId: "tpl-test" };
   live.push(bridge);
   return { bridge, received, dir, cfg };
 }
 
 function text(text: string, createTimeMs?: number) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    ...(createTimeMs !== undefined ? { create_time_ms: createTimeMs } : {}),
-    item_list: [{ type: 1, text_item: { text } }],
-  };
+  return inboundText(text, { createdAt: createTimeMs });
 }
 
 /** An image with no caption — the exact shape the hold exists for. */
 function image(extra: Record<string, unknown> = {}) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [{ type: 2, image_item: { media: { encrypt_query_param: "q", aes_key: "k" } } }],
-    ...extra,
-  };
+  return inboundAttachment("image", extra as never);
 }
 
 /** An image that carries its own caption, as one WeChat message. */
 function imageWithCaption(caption: string) {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [
-      { type: 1, text_item: { text: caption } },
-      { type: 2, image_item: { media: { encrypt_query_param: "q", aes_key: "k" } } },
-    ],
-  };
+  return inboundAttachment("image", { text: caption });
 }
 
 function fileMsg(fileName = "report.csv") {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [
-      { type: 4, file_item: { file_name: fileName, media: { encrypt_query_param: "q", aes_key: "k" } } },
-    ],
-  };
+  return inboundAttachment("file", { fileName: fileName });
 }
 
 function voiceMsg() {
-  return {
-    message_type: MessageType.USER,
-    from_user_id: "u1",
-    context_token: "tok",
-    item_list: [{ type: 3, voice_item: { media: { encrypt_query_param: "q", aes_key: "k" } } }],
-  };
+  return inboundAttachment("audio");
 }
 
 const asInbound = (bridge: unknown) => bridge as { handleMessage(m: unknown): Promise<void> };
@@ -293,14 +271,16 @@ describe("media merge: what is NOT held", () => {
     expect(blockTexts(received[1]!)[0]).toBe("这张图里是什么？");
   });
 
-  it("isHoldableMediaItem accepts image/file/video but not voice or a bare item", () => {
-    expect(isHoldableMediaItem({ type: 2, image_item: { media: { encrypt_query_param: "q" } } })).toBe(true);
-    expect(isHoldableMediaItem({ type: 4, file_item: { media: { encrypt_query_param: "q" } } })).toBe(true);
-    expect(isHoldableMediaItem({ type: 5, video_item: { media: { encrypt_query_param: "q" } } })).toBe(true);
-    expect(isHoldableMediaItem({ type: 3, voice_item: { media: { encrypt_query_param: "q" } } })).toBe(false);
-    // No downloadable reference: holding it could only produce "下载失败".
-    expect(isHoldableMediaItem({ type: 2, image_item: {} })).toBe(false);
-    expect(isHoldableMediaItem(undefined)).toBe(false);
+  it("isHoldableAttachment accepts image/file/video but not voice or a bare item", () => {
+    expect(isHoldableAttachment({ kind: "image", downloadCode: "code" })).toBe(true);
+    expect(isHoldableAttachment({ kind: "file", downloadCode: "code" })).toBe(true);
+    expect(isHoldableAttachment({ kind: "video", downloadCode: "code" })).toBe(true);
+    // A voice note arrives as TEXT (DingTalk transcribes it), so a raw audio
+    // blob has no usable payload to merge in.
+    expect(isHoldableAttachment({ kind: "audio", downloadCode: "code" })).toBe(false);
+    // No download handle: holding it could only produce "下载失败".
+    expect(isHoldableAttachment({ kind: "image", downloadCode: "" })).toBe(false);
+    expect(isHoldableAttachment(undefined)).toBe(false);
   });
 });
 
@@ -562,7 +542,7 @@ describe("/media is wired exactly like /merge", () => {
     await inbound.handleMessage(text("/media off"));
     expect(store.stored().mediaMergeEnabled).toBe(false);
 
-    const replies = sendTextMessage.mock.calls.map((c) => String(c[1])).join("\n");
+    const replies = sendTextMessage.mock.calls.map((c) => String(c[0])).join("\n");
     expect(replies).toContain("图片/文件合并已开启");
     expect(replies).toContain("@引用");
     expect(replies).toContain("图片/文件合并已关闭");
@@ -595,7 +575,7 @@ describe("/status reports the media switches", () => {
   it("shows the off state and the delivery wording by default", async () => {
     const { bridge } = makeBridge();
     await asInbound(bridge).handleMessage(text("/status"));
-    const status = sendTextMessage.mock.calls.map((c) => String(c[1])).find((t) => t.includes("图片/文件合并"));
+    const status = sendTextMessage.mock.calls.map((c) => String(c[0])).find((t) => t.includes("图片/文件合并"));
     expect(status).toBeTruthy();
     expect(status).toContain("图片/文件合并");
     expect(status).toContain("off");
@@ -608,7 +588,7 @@ describe("/status reports the media switches", () => {
     const inbound = asInbound(bridge);
     await inbound.handleMessage(text("/media at"));
     await inbound.handleMessage(text("/status"));
-    const status = sendTextMessage.mock.calls.map((c) => String(c[1])).find((t) => t.includes("交付: @引用"));
+    const status = sendTextMessage.mock.calls.map((c) => String(c[0])).find((t) => t.includes("交付: @引用"));
     expect(status).toBeTruthy();
   });
 
@@ -616,7 +596,7 @@ describe("/status reports the media switches", () => {
     const { bridge } = makeBridge({ mediaMergeEnabled: true, mediaHoldMs: 60_000 });
     await asInbound(bridge).handleMessage(image());
     await asInbound(bridge).handleMessage(text("/status"));
-    const status = sendTextMessage.mock.calls.map((c) => String(c[1])).find((t) => t.includes("图片/文件合并"));
+    const status = sendTextMessage.mock.calls.map((c) => String(c[0])).find((t) => t.includes("图片/文件合并"));
     expect(status).toContain("暂存 1 个附件");
     expect(status).toContain("等待 60s");
   });

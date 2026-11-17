@@ -1,8 +1,8 @@
 /**
  * Filesystem hygiene for the plugin's own storage directory.
  *
- * Everything under `~/.dsh-wechat` is sensitive: the iLink bot token, the
- * WeChat↔session mapping, the outbound queue, and the audit trail. The
+ * Everything under `~/.dsh-dingtalk` is sensitive: the iLink bot token, the
+ * DingTalk↔session mapping, the outbound queue, and the audit trail. The
  * directory therefore gets `0o700` and every file `0o600`, applied
  * unconditionally at creation time AND re-applied with an explicit `chmod`
  * (a pre-existing file keeps its old, possibly world-readable, mode —

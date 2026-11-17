@@ -1,5 +1,5 @@
 /**
- * DSH session mapper: binds a WeChat user to a live DSH agent.
+ * DSH session mapper: binds a DingTalk user to a live DSH agent.
  *
  * Creates fresh agents through `ctx.agents.create` (minting a durable
  * session id) or resumes persisted ones through `ctx.agents.resume` after
@@ -70,9 +70,9 @@ interface WorkspaceEntity {
 }
 
 /**
- * Mint a durable session id for a WeChat-bound session — the SAME format the
+ * Mint a durable session id for a DingTalk-bound session — the SAME format the
  * GUI uses (`session-<uuid>`, the same mint the session controller uses). Uniform
- * ids keep WeChat-created sessions indistinguishable from GUI-created ones
+ * ids keep DingTalk-created sessions indistinguishable from GUI-created ones
  * everywhere (lists, workspace accounting, log exports).
  */
 export function mintSessionId(): string {
@@ -134,7 +134,7 @@ export class AgentStore {
         await this.attachToWorkspace(user.cwd, user.sessionId);
         return { agent: handle.agent };
       } catch (err) {
-        console.error(`[dsh-wechat] resume session ${user.sessionId} failed: ${String(err)}`);
+        console.error(`[dsh-dingtalk] resume session ${user.sessionId} failed: ${String(err)}`);
         if (!options?.replaceOnResumeFailure) return { agent: undefined };
         replacedSessionId = user.sessionId;
         user.sessionId = "";
@@ -163,7 +163,7 @@ export class AgentStore {
       await this.attachToWorkspace(user.cwd, sessionId);
       return { agent: handle.agent, replacedSessionId };
     } catch (err) {
-      console.error(`[dsh-wechat] create session failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] create session failed: ${String(err)}`);
       return { agent: undefined, replacedSessionId };
     }
   }
@@ -171,7 +171,7 @@ export class AgentStore {
   /**
    * Account the session to the workspace owning `cwd` (create it on first
    * use), exactly like the GUI's session.create remote does via
-   * `workspace.attachSession`. Without this, WeChat-created sessions fall
+   * `workspace.attachSession`. Without this, DingTalk-created sessions fall
    * into the sidebar's "ungrouped" bucket: the workspace registry derives
    * membership from its durable `sessionIds` records, which only
    * `attachSession` (or the startup bootstrap) populates.
@@ -188,7 +188,7 @@ export class AgentStore {
       await workspace.attachSession(sessionId);
     } catch (err) {
       // Non-fatal: the session still works, it just shows ungrouped.
-      console.error(`[dsh-wechat] attach session ${sessionId} to workspace failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] attach session ${sessionId} to workspace failed: ${String(err)}`);
     }
   }
 
@@ -212,13 +212,13 @@ export class AgentStore {
     const message = createUserMessage({
       content,
       // kind 'user' — identical to messages sent from the GUI chat box, so
-      // the WeChat user's messages render as ordinary user messages (a
+      // the DingTalk user's messages render as ordinary user messages (a
       // 'plugin' source renders as "context injection" in the GUI).
       source: { kind: "user" },
     });
     // Record the minted id BEFORE followup/steer. Those calls synchronously
     // emit `agent/inbox/spliced`; the surface-prompt marker must already
-    // know this id or the splice handler treats the WeChat message as GUI.
+    // know this id or the splice handler treats the DingTalk message as GUI.
     onCreated?.(message.id);
     if (mode === "steer") {
       agent.steer(message);
@@ -230,7 +230,7 @@ export class AgentStore {
 }
 
 /**
- * Agent-scoped composition applied to every WeChat-bound session (fresh
+ * Agent-scoped composition applied to every DingTalk-bound session (fresh
  * create or resume): a preset mount joins the agent to its recorded (or
  * deployment-default) agent preset so the preset's tools and prompt sections
  * cover it — the same composition the GUI's `composeAgent` installs — and a
@@ -238,12 +238,12 @@ export class AgentStore {
  * routing populated exactly like the GUI does. Registered on the agent's own
  * scoped context so it never leaks into other sessions.
  *
- * NOTE: the WeChat surface prompt ("you are chatting through WeChat") is NOT
+ * NOTE: the DingTalk surface prompt ("you are chatting through DingTalk") is NOT
  * registered here anymore — it lives in a global dynamic runtime context
- * registered by index.ts (`dsh-wechat-surface`), whose text is evaluated per assembly
+ * registered by index.ts (`dsh-dingtalk-surface`), whose text is evaluated per assembly
  * from the bridge's per-session message-source map. That makes the prompt
- * follow the *message source* (WeChat vs GUI), so any session — old or new,
- * GUI- or WeChat-created — gets the WeChat prompt exactly while WeChat
+ * follow the *message source* (DingTalk vs GUI), so any session — old or new,
+ * GUI- or DingTalk-created — gets the DingTalk prompt exactly while DingTalk
  * messages drive it, and never while GUI messages drive it.
  */
 /**
@@ -263,7 +263,7 @@ function setupAgent(agentCtx: unknown, agent?: Agent): Agent | undefined {
  * route: `preStep` reads `agent.model.current()` and throws "has no
  * provider/model: set AgentOptions.provider and AgentOptions.model or record
  * a model selection". `current()` only reads a recorded `model/selection` or
- * `AgentOptions` — never the log's request header. A WeChat-minted session is
+ * `AgentOptions` — never the log's request header. A DingTalk-minted session is
  * created with neither (the bridge never knew the deployment route), and the
  * `agent/request` rewrite that used to fill it in at request time is gone, so
  * the first turn of every new session died.
@@ -320,7 +320,7 @@ function seedModelSelection(
   } catch (err) {
     // Non-fatal: the turn will surface the Host's own diagnostic if the
     // deployment really has no default route to fall back to.
-    console.error(`[dsh-wechat] seed model selection failed: ${String(err)}`);
+    console.error(`[dsh-dingtalk] seed model selection failed: ${String(err)}`);
   }
 }
 
@@ -334,7 +334,7 @@ export async function agentSetup(agentCtx: unknown, agent?: Agent): Promise<void
   // Preset mount — the GUI's composeAgent equivalent. The session's recorded
   // preset (header.agentPreset, written at creation) decides its tools and
   // prompt; an absent one falls back to the roster default (`mount` with no
-  // id). Without this, WeChat-created sessions lack the preset's tools
+  // id). Without this, DingTalk-created sessions lack the preset's tools
   // (pwsh, fs, web, skill, …) and prompt sections entirely.
   const presets = ctx.get?.<{
     mount(agentCtx: unknown, id?: string): Promise<unknown>;
@@ -343,7 +343,7 @@ export async function agentSetup(agentCtx: unknown, agent?: Agent): Promise<void
     try {
       await presets.mount(agentCtx, live?.session?.header?.agentPreset);
     } catch (err) {
-      console.error(`[dsh-wechat] preset mount failed: ${String(err)}`);
+      console.error(`[dsh-dingtalk] preset mount failed: ${String(err)}`);
     }
   }
 
@@ -359,11 +359,11 @@ export async function agentSetup(agentCtx: unknown, agent?: Agent): Promise<void
   // - DSH 0.2.1 (sessionController present, no `agent.model`) has no durable
   //   accessor: a fresh session's route can only come from the `agent/request`
   //   waterfall (its emptiness check runs AFTER it), so the bridge has to keep
-  //   filling it in. Dropping that listener (dsh-wechat 0.16.1) broke every
-  //   WeChat-created session there with "has no provider/model".
+  //   filling it in. Dropping that listener (dsh-dingtalk 0.16.1) broke every
+  //   DingTalk-created session there with "has no provider/model".
   //
   // Both branches read the live `modelSelection` projection rather than a
-  // setup-time snapshot, so a GUI switch reaches WeChat immediately.
+  // setup-time snapshot, so a GUI switch reaches DingTalk immediately.
   const controller = ctx.get?.<{ selectModel?: unknown }>("sessionController");
   const hostOwnsSelection = typeof controller?.selectModel === "function";
   const modelAccessor = (
@@ -372,7 +372,7 @@ export async function agentSetup(agentCtx: unknown, agent?: Agent): Promise<void
   const hostRecordsSelection = typeof modelAccessor?.select === "function";
 
   // 0.2.2 refuses to start a step for a route-less Agent, before any
-  // waterfall runs; a WeChat-minted session has neither AgentOptions nor a
+  // waterfall runs; a DingTalk-minted session has neither AgentOptions nor a
   // recorded selection. Record one up front (no-op when the session already
   // has a route). See `seedModelSelection`.
   if (hostRecordsSelection) seedModelSelection(ctx, live);
