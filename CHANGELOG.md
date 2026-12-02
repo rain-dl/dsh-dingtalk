@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **回复里的本地截图在钉钉里只剩灰色占位，看不到图。** 根因是回答正文被当作 Markdown 交给钉钉呈现（流式 AI 卡片与 `sampleMarkdown` 都是）：Agent 在回答里写的是本地图片路径（`![](build/shots/ui_scale_200.png)`，桌面 GUI 能内联渲染），而钉钉客户端读不到本机文件系统，于是画成「破图」占位符——这与发送链路无关，媒体上传和 `sampleImageMsg` 本身是好的。
+  - 新增 `src/adapter/outbound-images.ts`：出站正文里的**本地**图片引用被摘出正文，改为真正的图片消息（`oapi media/upload` → `sampleImageMsg`）；远端 URL、`data:` 等仍留在 Markdown 里由客户端自己加载。
+  - 卡片路径下图片**等卡片收尾后**再发，避免图片跑到答案上方；卡片不可用时随普通文本按序紧接发送。摘不出的本地引用（文件不存在/为空/超过 `maxOutgoingFileBytes`）改写为 `（图片不存在/不可用/过大：<名称>）`，不再让用户看到占位。
+  - `send_dingtalk` 的 `text` 参数走同一套规则；`file_path` 发图本来就走图片消息，不受影响。
+  - 用例：相对/绝对/Windows 盘符判定、尖括号写法、远端 URL 保留、不可用图片改写、顺序与空行折叠。
+
 ## [0.1.0] - 2026-11-16
 
 ### Changed

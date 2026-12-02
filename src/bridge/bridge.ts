@@ -48,6 +48,12 @@ import {
 } from "../dingtalk/types.js";
 import { dingTalkMessageToPrompt, isHoldableAttachment } from "../adapter/inbound.js";
 import { formatForDingTalk } from "../adapter/outbound.js";
+import {
+  OUTBOUND_IMAGE_EXTENSIONS,
+  splitLocalImages,
+  type LocalImageResolution,
+  type OutboundImage,
+} from "../adapter/outbound-images.js";
 import { ExecutionProcess } from "../adapter/process-format.js";
 import type { AssistantStreamFrame, OutputContentBlock, ToolCallData, ToolResultData } from "../dsh/types.js";
 import { formatQuestionForDingTalk, parseQuestionReply, buildAnswer } from "../adapter/question-format.js";
@@ -812,6 +818,16 @@ export class DingTalkDSHBridge {
    * instead of a wall of messages.
    */
   private readonly turnCards = new Map<string, TurnCard>();
+
+  /**
+   * Images lifted out of a turn's Markdown, waiting for the card to close.
+   *
+   * The streaming card renders Markdown, but it can only LOAD remote images, so
+   * a local screenshot has to travel as its own image message — and after the
+   * card is finished, otherwise the pictures land above the answer they belong
+   * to.
+   */
+  private readonly turnImages = new Map<string, OutboundImage[]>();
   /** Reacted inbound messages per user, so the 🤔 can be recalled on turn end. */
   private readonly reactions = new Map<string, { messageId: string; conversationId: string }>();
   /**
@@ -1494,6 +1510,7 @@ export class DingTalkDSHBridge {
     if (existing) {
       if (existing.sessionId !== sessionId) {
         this.finishTurnCard(userId, "superseded");
+        this.flushTurnImages(userId);
         this.openTurnCard(userId, sessionId);
       }
       return;
@@ -1524,6 +1541,7 @@ export class DingTalkDSHBridge {
    */
   private endTyping(userId: string, reason: string): void {
     this.finishTurnCard(userId, reason);
+    this.flushTurnImages(userId);
     void this.setReaction(userId, false);
   }
 
@@ -3486,8 +3504,18 @@ export class DingTalkDSHBridge {
    * ordinary message path.
    */
   private pushOutput(userId: string, text: string, plainText = false): void {
-    if (this.pushCardText(userId, text)) return;
-    void this.sendReply(userId, text, { plainText }).catch((err) => this.log(`output send failed: ${String(err)}`));
+    // A local `![](path)` can never load inside DingTalk (card or Markdown
+    // message alike), so the pictures are lifted out here and delivered as real
+    // image messages instead of being painted as placeholders.
+    const { text: body, images } = this.splitOutboundImages(userId, text);
+    if (this.pushCardText(userId, body)) {
+      this.holdTurnImages(userId, images);
+      return;
+    }
+    if (body) {
+      void this.sendReply(userId, body, { plainText }).catch((err) => this.log(`output send failed: ${String(err)}`));
+    }
+    void this.deliverOutboundImages(userId, images);
   }
 
   /** Drop unfinished process / silent prose when its conversation leaves the live feed. */
@@ -7875,7 +7903,10 @@ export class DingTalkDSHBridge {
           : `queued ${kind} ${fileName}; 钉钉发送失败已暂存，用户可发送 /next 重试` };
     }
     if (args.text) {
-      const segments = splitText(args.text, this.config.textChunkLimit);
+      // Same rule as any other outbound body: a local `![](path)` reference can
+      // never load in DingTalk, so the picture leaves as an image message.
+      const { text: body, images } = this.splitOutboundImages(user.userId, args.text);
+      const segments = splitText(body, this.config.textChunkLimit);
       let sent = 0;
       let queued = 0;
       for (const segment of segments) {
@@ -7887,6 +7918,10 @@ export class DingTalkDSHBridge {
         } else {
           return { ok: false, message: this.credentialsRejected ? "钉钉凭据被拒绝：请在设置页更新" : "failed to send DingTalk message" };
         }
+      }
+      await this.deliverOutboundImages(user.userId, images);
+      if (segments.length === 0 && images.length > 0) {
+        return { ok: true, message: `sent ${images.length} image(s)` };
       }
       return queued === 0
         ? { ok: true, message: `sent ${sent} message(s)` }
@@ -8104,6 +8139,63 @@ export class DingTalkDSHBridge {
       this.cacheNoticeSent = false;
       if (isAuthError(err)) this.markCredentialsRejected(String(err));
       this.persistOutboundState(userId);
+    }
+  }
+
+  /** Hold lifted images until the turn's card is closed. */
+  private holdTurnImages(userId: string, images: readonly OutboundImage[]): void {
+    if (images.length === 0) return;
+    const held = this.turnImages.get(userId);
+    if (held) held.push(...images);
+    else this.turnImages.set(userId, [...images]);
+  }
+
+  /** Deliver whatever the turn held, exactly once. */
+  private flushTurnImages(userId: string): void {
+    const images = this.turnImages.get(userId);
+    this.turnImages.delete(userId);
+    if (images && images.length > 0) void this.deliverOutboundImages(userId, images);
+  }
+
+  /**
+   * Decide what one Markdown image target becomes: a local file to attach, or
+   * the reason it cannot be attached. Remote URLs and non-image files report
+   * "other" and stay in the text — DingTalk loads or lists those itself.
+   */
+  private resolveOutboundImage(target: string, cwd: string): LocalImageResolution {
+    const absolute = path.isAbsolute(target) ? target : path.resolve(cwd, target);
+    const extension = path.extname(absolute).slice(1).toLowerCase();
+    if (!OUTBOUND_IMAGE_EXTENSIONS.has(extension)) return { kind: "other" };
+    let stats: fs.Stats;
+    try {
+      stats = fs.statSync(absolute);
+    } catch {
+      return { kind: "unavailable", reason: "图片不存在" };
+    }
+    if (!stats.isFile() || stats.size === 0) return { kind: "unavailable", reason: "图片不可用" };
+    if (stats.size > this.maxOutgoingFileBytes()) return { kind: "unavailable", reason: "图片过大" };
+    return { kind: "image", path: absolute };
+  }
+
+  /** Lift local image references out of one outbound body. */
+  private splitOutboundImages(userId: string, text: string): { text: string; images: OutboundImage[] } {
+    const cwd = this.state.getUser(userId)?.cwd ?? this.config.cwd;
+    return splitLocalImages(text, (target) => this.resolveOutboundImage(target, cwd));
+  }
+
+  /** Send lifted images in order, through the same durable queue as replies. */
+  private async deliverOutboundImages(userId: string, images: readonly OutboundImage[]): Promise<void> {
+    for (const image of images) {
+      if (!this.botReady()) {
+        this.logDropOutbound(image.name);
+        return;
+      }
+      try {
+        const outcome = await this.deliverOutbound(userId, { kind: "file", filePath: image.path, fileName: image.name });
+        if (outcome === "failed") this.log(`drop outbound image: ${image.name}`);
+      } catch (err) {
+        this.log(`outbound image failed (${image.name}): ${String(err)}`);
+      }
     }
   }
 
