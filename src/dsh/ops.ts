@@ -4,7 +4,7 @@
  * checks — no runtime imports of `@deepseek-ai/*` packages.
  */
 
-import type { Agent, AgentSession, AgentSessionLike, JobsService, SessionProjectionService, TurnBoundaryState } from "./types.js";
+import type { Agent, AgentSession, AgentSessionLike, JobsService, SessionProjectionService, SubagentRuntimeService, TurnBoundaryState } from "./types.js";
 import { modelSelectionFromProjection, sessionEvents } from "./types.js";
 import type { BridgeContext } from "./sessions.js";
 
@@ -1453,6 +1453,22 @@ export class DshOps {
    */
   jobs(): JobsService | undefined {
     return this.get<JobsService>("jobs");
+  }
+
+  // ─── Subagents ───
+
+  /**
+   * The `ctx.subagents` runtime (`@deepseek-ai/dsh-subagent`). `/status`
+   * uses it for ONE thing: the live `activity` of the bound session's direct
+   * children, because `subagentCatalog` is a durable directory and never
+   * records whether a child is still resident.
+   *
+   * Returns `undefined` when the plugin is not composed (a profile without
+   * subagent delegation) — the caller then renders the directory count alone
+   * instead of printing "未挂载".
+   */
+  subagents(): SubagentRuntimeService | undefined {
+    return this.get<SubagentRuntimeService>("subagents");
   }
 
   /**

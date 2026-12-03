@@ -91,7 +91,7 @@ export interface AgentSession {
    * `cwd` is what the `send_dingtalk` file bound is evaluated against, so the
    * field is declared here rather than reached for through a cast.
    */
-  header?: { id?: string; agentPreset?: string; cwd?: string };
+  header?: { id?: string; agentPreset?: string; cwd?: string; origin?: "subagent" };
   /** Legacy in-memory log (pre-0.1.5). Prefer {@link snapshotEvents}. */
   events?: readonly SessionEventRecord[];
   /**
@@ -351,6 +351,42 @@ export interface JobViewLike {
  */
 export interface JobsService {
   list(caller?: string): readonly JobViewLike[];
+}
+
+// ─── Subagent runtime (ctx.subagents) ─────────────────────────────────────
+
+/**
+ * One row of the host's recursive subagent listing
+ * (`SubagentRuntime.listDescendants`), narrowed to the fields `/status`
+ * reads.
+ *
+ * `activity` is the host's own vocabulary: `"running"` means a resident
+ * Session exists for that child (so `/status` may say it is still alive),
+ * `"inactive"` means the child exists only durably. Diagnostics
+ * (`kind: "diagnostic"`) describe a catalog that could not be read, not a
+ * child, so they are ignored. `depth` is 1 for a direct child.
+ */
+export interface SubagentActivityRow {
+  readonly id: string;
+  readonly kind?: "child" | "diagnostic";
+  readonly depth?: number;
+  readonly activity?: "running" | "inactive";
+}
+
+/**
+ * Structural surface of `ctx.subagents` (`@deepseek-ai/dsh-subagent`).
+ *
+ * Only the listing entry is declared — the bridge never starts, resumes,
+ * interrupts or messages a child; `/status` just reports which children of
+ * the bound session are still resident. `SubagentRuntime.listDescendants`
+ * walks parent-owned catalogs without loading any Agent, which is what makes
+ * it cheap enough to call on every `/status`.
+ */
+export interface SubagentRuntimeService {
+  listDescendants(
+    rootSessionId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly SubagentActivityRow[]>;
 }
 
 /**

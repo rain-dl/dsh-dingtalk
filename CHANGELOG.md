@@ -19,6 +19,11 @@
   - `send_dingtalk` 的 `text` 参数走同一套规则；`file_path` 发图本来就走图片消息，不受影响。
   - 用例：相对/绝对/Windows 盘符判定、尖括号写法、远端 URL 保留、不可用图片改写、顺序与空行折叠。
 
+- **`/status` 的 `subagent` 行永远显示「（无）」，明明有子智能体在跑。** 根因是渲染器认错了宿主的投影形状：DSH 的 `subagent` 投影是**本会话自身的子智能体身份**（`{ mode, label?, seq }`，主会话恒为 `null`），从来不是 `{ status, children }`；「创建过哪几个子任务」是另一个投影 `subagentCatalog`（父会话的持久目录），而「是否还在跑」只有 `ctx.subagents.listDescendants()` 的 `activity` 知道。
+  - `subagent` 行改成真实语义：主会话显示 `（主会话）`，子任务会话显示 `子智能体 · <mode> · <label>`（one-shot 无 label 时省略后缀）。
+  - 新增 `subagentCatalog` 行，归入 `[模式]`（简洁模式也可见）：`2 个 · 1 运行中（reviewer、checker）`。活动态由桥在渲染前合入；`ctx.subagents` 缺失或读取抛错时只报数量，绝不写成「0 运行中」。
+  - 主会话不再显示 `subagentTiming`：该投影在主会话恒为 0，原来渲染成「未结算」，会被读成「有子任务没结算」。
+  - 用例：真实身份形状、目录计数与名字、活动态合入（含不修改入参）、端到端 `/status`、子智能体服务读不到时的降级。
 
 ## [0.1.0] - 2026-11-16
 

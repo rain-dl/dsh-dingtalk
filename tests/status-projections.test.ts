@@ -83,6 +83,7 @@ function makeMockProjections(opts: MockProjectionsOptions = {}) {
 function makeBridge(opts: {
   agent: { agent: unknown; received: unknown[] };
   projections?: unknown;
+  subagents?: unknown;
 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wx-proj-"));
   const agentsService = {
@@ -95,6 +96,7 @@ function makeBridge(opts: {
     get: (name: string) => {
       if (name === "agents") return agentsService;
       if (name === "sessionProjections" && opts.projections) return opts.projections;
+      if (name === "subagents" && opts.subagents) return opts.subagents;
       return undefined;
     },
     on: () => () => {},
@@ -118,6 +120,75 @@ function dingtalkTextMessage(text: string) {
 describe("/status — session-level projection section (generic)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("reports this session's running subagents (catalog + live activity)", async () => {
+    const mock = makeMockAgent("wx-s1");
+    const projections = makeMockProjections({
+      values: {
+        subagent: null,
+        subagentCatalog: [
+          { id: "sub-1", createdAt: 1, mode: "continuable", label: "reviewer", name: "reviewer" },
+          { id: "sub-2", createdAt: 2, mode: "one-shot", label: "checker", name: "checker" },
+        ],
+        subagentTiming: { settledMs: 0 },
+      },
+    });
+    const subagents = {
+      listDescendants: async () => [
+        { kind: "child", id: "sub-1", depth: 1, mode: "continuable", activity: "running" },
+        { kind: "child", id: "sub-2", depth: 1, mode: "one-shot", activity: "inactive" },
+      ],
+    };
+    const bridge = makeBridge({ agent: mock, projections, subagents });
+    {
+      const state = (bridge as unknown as {
+        state: { ensureUser(u: string, c: string): unknown; update(u: string, p: unknown): void };
+      }).state;
+      state.ensureUser("u1", "C:\\work");
+      state.update("u1", { sessionId: "wx-s1" });
+    }
+
+    await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
+      dingtalkTextMessage("/status"),
+    );
+
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
+    expect(text).toContain("• subagent: （主会话）");
+    expect(text).toContain("• subagentCatalog: 2 个 · 1 运行中（reviewer、checker）");
+    // 主会话没有「自己的子智能体轮次计时」：0 不能被报成「未结算」。
+    expect(text).not.toContain("subagentTiming");
+  });
+
+  it("still counts the catalog when the subagent runtime cannot be read", async () => {
+    const mock = makeMockAgent("wx-s1");
+    const projections = makeMockProjections({
+      values: {
+        subagentCatalog: [{ id: "sub-1", createdAt: 1, mode: "one-shot", name: "solo" }],
+      },
+    });
+    const subagents = {
+      listDescendants: async () => {
+        throw new Error("listing unavailable");
+      },
+    };
+    const bridge = makeBridge({ agent: mock, projections, subagents });
+    {
+      const state = (bridge as unknown as {
+        state: { ensureUser(u: string, c: string): unknown; update(u: string, p: unknown): void };
+      }).state;
+      state.ensureUser("u1", "C:\\work");
+      state.update("u1", { sessionId: "wx-s1" });
+    }
+
+    await (bridge as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage(
+      dingtalkTextMessage("/status"),
+    );
+
+    const [text] = sendTextMessage.mock.calls[0]! as [string, unknown];
+    // Activity unknown → count only; never "0 运行中" for a failed read.
+    expect(text).toContain("• subagentCatalog: 1 个（solo）");
+    expect(text).not.toContain("运行中");
   });
 
   it("lists a plan projection under '会话级状态'", async () => {
@@ -435,7 +506,7 @@ describe("renderProjectionValue (pure)", () => {
 
 // ─── Smart projection renderers (per-key) + section aggregator ─────────
 
-import { renderProjectionSection } from "../src/bridge/slash.js";
+import { mergeSubagentActivity, renderProjectionSection } from "../src/bridge/slash.js";
 
 describe("renderProjectionSection — smart renderers", () => {
   describe("plan", () => {
@@ -495,19 +566,85 @@ describe("renderProjectionSection — smart renderers", () => {
   });
 
   describe("subagent", () => {
-    it("renders null as (无)", () => {
-      expect(renderProjectionSection({ subagent: null }).join("\n")).toContain("• subagent: （无）");
+    it("renders null as 主会话", () => {
+      expect(renderProjectionSection({ subagent: null }).join("\n"))
+        .toContain("• subagent: （主会话）");
     });
-    it("renders with status + count from children array", () => {
-      const lines = renderProjectionSection({
-        subagent: { status: "idle", children: [{ id: 1 }, { id: 2 }, { id: 3 }] },
-      });
-      expect(lines.join("\n")).toContain("idle · 3 个子任务");
+    it("renders a continuable child identity with its label", () => {
+      const out = renderProjectionSection({
+        subagent: { mode: "continuable", label: "reviewer", seq: 3 },
+      }).join("\n");
+      expect(out).toContain("子智能体 · continuable · reviewer");
     });
-    it("renders with status only when no children array", () => {
-      const lines = renderProjectionSection({ subagent: { status: "running" } });
-      expect(lines.join("\n")).toContain("running");
-      expect(lines.join("\n")).not.toContain("个子任务");
+    it("renders a one-shot child identity that carries no label", () => {
+      const out = renderProjectionSection({ subagent: { mode: "one-shot", seq: 3 } }).join("\n");
+      expect(out).toContain("子智能体 · one-shot");
+      expect(out).not.toContain("undefined");
+    });
+    it("falls back to JSON for the shape the host never publishes", () => {
+      const out = renderProjectionSection({ subagent: { status: "running" } }).join("\n");
+      expect(out).toContain('"status":"running"');
+    });
+  });
+
+  describe("subagentCatalog", () => {
+    it("renders an empty directory as (无)", () => {
+      expect(renderProjectionSection({ subagentCatalog: [] }).join("\n"))
+        .toContain("• subagentCatalog: （无）");
+    });
+    it("counts children and lists names (name wins over label)", () => {
+      const out = renderProjectionSection({
+        subagentCatalog: [
+          { id: "s1", createdAt: 1, mode: "continuable", label: "reviewer", name: "reviewer" },
+          { id: "s2", createdAt: 2, mode: "one-shot", label: "checker" },
+        ],
+      }).join("\n");
+      expect(out).toContain("• subagentCatalog: 2 个（reviewer、checker）");
+    });
+    it("reports the running count once activity is merged", () => {
+      const out = renderProjectionSection({
+        subagentCatalog: [
+          { id: "s1", createdAt: 1, mode: "continuable", label: "reviewer", activity: "running" },
+          { id: "s2", createdAt: 2, mode: "one-shot", label: "checker", activity: "inactive" },
+        ],
+      }).join("\n");
+      expect(out).toContain("2 个 · 1 运行中（reviewer、checker）");
+    });
+    it("stays in the [模式] bucket so brief mode still shows it", () => {
+      const out = renderProjectionSection(
+        { subagentCatalog: [{ id: "s1", createdAt: 1, mode: "one-shot" }] },
+        { mode: "brief" },
+      ).join("\n");
+      expect(out).toContain("[模式]");
+      expect(out).toContain("subagentCatalog: 1 个");
+    });
+  });
+
+  describe("mergeSubagentActivity", () => {
+    it("annotates matching children by id without mutating the input", () => {
+      const values = {
+        subagentCatalog: [{ id: "s1", mode: "one-shot" }, { id: "s2", mode: "continuable" }],
+      };
+      const merged = mergeSubagentActivity(values, [
+        { id: "s2", activity: "running" },
+        { id: "s9", activity: "inactive" },
+      ]);
+      expect(merged).not.toBe(values);
+      expect(merged.subagentCatalog).toEqual([
+        { id: "s1", mode: "one-shot" },
+        { id: "s2", mode: "continuable", activity: "running" },
+      ]);
+      expect(values.subagentCatalog).toEqual([
+        { id: "s1", mode: "one-shot" },
+        { id: "s2", mode: "continuable" },
+      ]);
+    });
+    it("returns the same reference when there is nothing to merge", () => {
+      const empty = { subagentCatalog: [] as unknown[] };
+      expect(mergeSubagentActivity(empty, [{ id: "s1", activity: "running" }])).toBe(empty);
+      const noRows = { subagentCatalog: [{ id: "s1" }] };
+      expect(mergeSubagentActivity(noRows, [])).toBe(noRows);
+      expect(mergeSubagentActivity(noRows, undefined)).toBe(noRows);
     });
   });
 

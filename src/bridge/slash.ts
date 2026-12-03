@@ -1946,6 +1946,7 @@ const PROJECTION_GROUP: Record<string, ProjectionGroup> = {
   plan: "mode",
   goal: "mode",
   subagent: "mode",
+  subagentCatalog: "mode",
   todos: "mode",
   // Usage / stats — numeric snapshots the user tracks
   contextPressure: "usage",
@@ -2011,12 +2012,58 @@ function renderGoalProjection(v: unknown): string | undefined {
   return `${phase} · ${objSuffix} · ${rounds} 轮`;
 }
 
+/**
+ * `subagent` — this session's identity AS a subagent
+ * (`SubagentIdentityProjection`, folded from its own `subagent/descriptor`).
+ *
+ * DSH publishes exactly two arms: `null` for a session that is nobody's
+ * child (the ordinary case — a session the user opened, which is what the
+ * DingTalk user's bound session almost always is), or `{ mode, label?, seq }`
+ * for a child. The `{ status, children }` shape an earlier version of this
+ * renderer expected is never published by the host, which is why the row
+ * read 「（无）」 even while children were running.
+ *
+ * Running children are a different projection — `subagentCatalog`, the
+ * parent-owned directory — and live activity comes from
+ * `ctx.subagents.listDescendants()`; the bridge merges it in with
+ * {@link mergeSubagentActivity} before rendering.
+ */
 function renderSubagentProjection(v: unknown): string | undefined {
-  if (v === null) return "（无）";
+  if (v === null) return "（主会话）";
   if (!isObj(v)) return undefined;
-  const status = str(v.status) ?? "active";
-  const count = Array.isArray(v.children) ? v.children.length : num(v.count);
-  return count !== undefined ? `${status} · ${count} 个子任务` : `${status}`;
+  const mode = str(v.mode);
+  if (mode === undefined) return undefined;
+  const label = str(v.label);
+  return label === undefined || label.length === 0
+    ? `子智能体 · ${mode}`
+    : `子智能体 · ${mode} · ${label}`;
+}
+
+/**
+ * `subagentCatalog` — the parent-owned directory of this session's DIRECT
+ * children (`SubagentCatalogEntry[]`, empty for every leaf session).
+ *
+ * The durable projection records creation facts only (`id`, `createdAt`,
+ * `mode`, `name`/`label`) and never says whether a child is still alive, so
+ * the count renders unconditionally and the running count appears only when
+ * the bridge has merged live activity in. The merged `activity` field is
+ * bridge-added, not host-published — a host without `ctx.subagents` still
+ * gets an honest 「N 个」.
+ */
+function renderSubagentCatalogProjection(v: unknown): string | undefined {
+  if (!Array.isArray(v)) return undefined;
+  if (v.length === 0) return "（无）";
+  const rows = v.filter(isObj);
+  const names: string[] = [];
+  for (const row of rows) {
+    const name = str(row.name) ?? str(row.label);
+    if (name !== undefined && name.length > 0 && !names.includes(name)) names.push(name);
+  }
+  const probed = rows.filter((row) => str(row.activity) !== undefined).length;
+  const running = rows.filter((row) => str(row.activity) === "running").length;
+  const head = probed > 0 ? `${rows.length} 个 · ${running} 运行中` : `${rows.length} 个`;
+  const nameText = names.length > 0 ? `（${truncateForDingTalk(names.join("、"), 40)}）` : "";
+  return head + nameText;
 }
 
 function renderTodosProjection(v: unknown): string | undefined {
@@ -2154,6 +2201,7 @@ const PROJECTION_RENDERERS: Record<string, (v: unknown) => string | undefined> =
   plan: renderPlanProjection,
   goal: renderGoalProjection,
   subagent: renderSubagentProjection,
+  subagentCatalog: renderSubagentCatalogProjection,
   todos: renderTodosProjection,
   contextPressure: renderContextPressureProjection,
   contextBreakdown: renderContextBreakdownProjection,
@@ -2165,6 +2213,59 @@ const PROJECTION_RENDERERS: Record<string, (v: unknown) => string | undefined> =
   permissions: renderPermissionsProjection,
   imageLimits: renderImageLimitsProjection,
 };
+
+// ─── Subagent live-activity merge ────────────────────────────────────────
+//
+// `subagentCatalog` is a DURABLE directory: it says which children were
+// created, never whether one is still resident. Live activity belongs to
+// `ctx.subagents.listDescendants()` — `activity: 'running' | 'inactive'`,
+// the same vocabulary the GUI's agent view uses ("running" = a resident
+// Session exists for that child). `/status` therefore merges that map into
+// a COPY of the projection values immediately before rendering, so the
+// renderer stays pure and a host without the `subagents` service still gets
+// an honest 「N 个」.
+
+/** One live-activity fact this merge consumes (`listDescendants` row subset). */
+export interface SubagentActivityFact {
+  readonly id: string;
+  readonly activity?: "running" | "inactive";
+}
+
+/**
+ * Annotate every `subagentCatalog` entry with the child's live `activity`,
+ * matched by child id. Pure: the input map is never mutated, and the same
+ * reference is returned when there is nothing to merge (no catalog, no
+ * activity rows, or no matching ids) so callers can compare cheaply.
+ *
+ * @param values The `snapshot(session).values` map from
+ *   `ctx.sessionProjections`.
+ * @param rows Direct-child activity facts, or `undefined` when the runtime
+ *   service is absent / the read failed.
+ * @returns A values map whose `subagentCatalog` entries carry `activity`.
+ */
+export function mergeSubagentActivity(
+  values: Record<string, unknown>,
+  rows: readonly SubagentActivityFact[] | undefined,
+): Record<string, unknown> {
+  const catalog = values.subagentCatalog;
+  if (!Array.isArray(catalog) || catalog.length === 0) return values;
+  if (rows === undefined || rows.length === 0) return values;
+  const activity = new Map<string, "running" | "inactive">();
+  for (const row of rows) {
+    if (row.activity === "running" || row.activity === "inactive") {
+      activity.set(row.id, row.activity);
+    }
+  }
+  if (activity.size === 0) return values;
+  const merged = catalog.map((entry) => {
+    if (!isObj(entry)) return entry;
+    const id = entry.id;
+    if (typeof id !== "string") return entry;
+    const live = activity.get(id);
+    return live === undefined ? entry : { ...entry, activity: live };
+  });
+  return { ...values, subagentCatalog: merged };
+}
 
 /**
  * Render the full projection section that `/status` appends under the

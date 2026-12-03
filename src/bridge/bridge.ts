@@ -95,6 +95,7 @@ import {
   isAtCommandAttempt,
   isBypassSlashCommand,
   isSkillCommandAttempt,
+  mergeSubagentActivity,
   parseAtCommand,
   parseCommandName,
   parseForkCommand,
@@ -147,6 +148,7 @@ import {
   type ReasoningCommand,
   type SessionCommand,
   type SkillCommand,
+  type SubagentActivityFact,
   type WorkspaceCommand,
   type WorkStepsCommand,
 } from "./slash.js";
@@ -7428,7 +7430,19 @@ export class DingTalkDSHBridge {
           // is structurally compatible with `AgentSessionLike` at
           // runtime.
           const { values } = proj.snapshot(agent.session as never);
-          sectionLines = renderProjectionSection(values, { mode: this.config.statusMode });
+          // DSH 的 `subagent*` 三键说的不是同一件事，混着读会得出「没有子智能体」
+          // 的错误结论：
+          //   subagent         本会话「作为子智能体」的身份（主会话恒为 null）
+          //   subagentCatalog  本会话创建过的直接子任务目录（静态，只有创建事实）
+          //   subagentTiming   子任务会话自己的轮次计时（主会话恒为 0 → 「未结算」）
+          // 所以：主会话不显示 subagentTiming（那行会被读成「有子任务没结算」），
+          // 并把 `ctx.subagents` 的实时活动态合入目录，行里才看得出谁还在跑。
+          const view: Record<string, unknown> = { ...values };
+          if (agent.session.header?.origin !== "subagent") delete view.subagentTiming;
+          const activity = await this.collectSubagentActivity(user.sessionId);
+          sectionLines = renderProjectionSection(mergeSubagentActivity(view, activity), {
+            mode: this.config.statusMode,
+          });
         } catch (err) {
           console.warn(`[dsh-dingtalk] sessionProjections.snapshot failed: ${String(err)}`);
         }
@@ -7515,6 +7529,51 @@ export class DingTalkDSHBridge {
         ...(typeof job.progress === "string" ? { progress: job.progress } : {}),
         ...(typeof job.startedAt === "number" ? { startedAt: job.startedAt } : {}),
       });
+    }
+    return out;
+  }
+
+  /**
+   * 本会话直接子智能体的实时活动态，供 `/status` 的 `subagentCatalog` 行显示
+   * 「N 个 · X 运行中」。
+   *
+   * 为什么需要它：`subagentCatalog` 投影是**持久目录**（谁被创建过），宿主从不
+   * 在其中写活动态；`subagent` 投影是**本会话自身的子智能体身份**，主会话恒为
+   * null。两者都不是「现在有哪些子任务在跑」，所以活动态只能问
+   * `ctx.subagents.listDescendants()`——它给出的 `activity` 与 GUI 智能体视图
+   * 同源（`running` = 该子任务仍有驻留 Session）。
+   *
+   * 失败语义（与 `[后台任务]` 一致）：`/status` 绝不因为一行诊断而失败 ——
+   *   - 无绑定会话 / 无 `ctx.subagents` 服务 → `undefined`（行退化成只报数量）；
+   *   - 宿主没有 `listDescendants`（老版本） → `undefined`，不打印「未挂载」；
+   *   - 读取抛错 → `undefined` + 一条 warn，绝不把失败说成「0 个运行中」。
+   *
+   * 只取 `depth === 1` 的 `child` 行：`diagnostic` 行描述的是某个目录读不出来，
+   * 不是子任务；孙任务属于子任务自己的 `/status`，不在这里重复计数。
+   */
+  private async collectSubagentActivity(
+    sessionId: string | undefined,
+  ): Promise<SubagentActivityFact[] | undefined> {
+    if (!sessionId) return undefined;
+    const runtime = this.ops.subagents();
+    if (!runtime || typeof runtime.listDescendants !== "function") return undefined;
+    let rows: readonly unknown[];
+    try {
+      rows = await runtime.listDescendants(sessionId);
+    } catch (err) {
+      console.warn(`[dsh-dingtalk] subagents.listDescendants(${maskUserId(sessionId)}) failed: ${String(err)}`);
+      return undefined;
+    }
+    if (!Array.isArray(rows)) return undefined;
+    const out: SubagentActivityFact[] = [];
+    for (const raw of rows) {
+      if (!raw || typeof raw !== "object") continue;
+      const row = raw as { id?: unknown; kind?: unknown; depth?: unknown; activity?: unknown };
+      if (typeof row.id !== "string" || !row.id) continue;
+      if (row.kind === "diagnostic") continue;
+      if (row.depth !== undefined && row.depth !== 1) continue;
+      if (row.activity !== "running" && row.activity !== "inactive") continue;
+      out.push({ id: row.id, activity: row.activity });
     }
     return out;
   }
