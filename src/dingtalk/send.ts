@@ -1,20 +1,25 @@
 /**
  * Outbound facade: one place that decides HOW a message reaches the user.
  *
- * Two transports exist on purpose:
+ * Two transports exist, and WHICH one goes first is decided by rendering, not
+ * by convenience:
  *
- * - **session webhook** — a per-inbound-message reply URL that needs no
- *   `userId` and is valid for ~1.5h. It is the default reply path: it works
- *   for external contacts that have no staff id.
- * - **robot API** — the proactive path (`oToMessages/batchSend`), used when
- *   the webhook has expired (a delayed answer after a long turn) or when the
- *   bridge pushes something on its own (notifications, `send_dingtalk`).
+ * - **robot API** (`oToMessages/batchSend`, `sampleMarkdown`) — renders the
+ *   Markdown every answer, notice and command reply is written in. It is the
+ *   primary route.
+ * - **session webhook** — a per-inbound-message reply URL valid for ~1.5h that
+ *   needs no `userId`, so it is the only route that reaches an external contact
+ *   with no staff id. It accepts a Markdown payload but the CLIENT DOES NOT
+ *   RENDER IT: the recipient sees the raw source (`## 标题`, `| a | b |`,
+ *   `**加粗**`, `[文字](链接)`). It is therefore a fallback, and the body is
+ *   reduced to plain text before it is sent over that route.
  *
  * Falling back from one to the other is built in, so a loop that keeps a
  * session alive for hours never loses a message to an expired webhook.
  */
 
 import { isAuthError, isRateLimitError, isTransientError, type DingTalkApi } from "./api.js";
+import { markdownToPlainText } from "./plain-text.js";
 import {
   splitDingTalkText,
   type DingTalkCredentials,
@@ -60,43 +65,48 @@ export function splitText(text: string, limit: number): string[] {
 
 /**
  * Send one text message. Throws only when BOTH routes are unavailable or
- * refused — a webhook that expired *during* the call is retried over the
- * robot API, which is the normal case for a long turn.
+ * refused.
+ *
+ * Order is deliberate: the robot API renders Markdown, the webhook does not.
+ * Sending a Markdown answer over the webhook first would show the user raw
+ * syntax whenever a reply is timely enough to have a live webhook — i.e. in the
+ * common case — so the robot route leads and the webhook is the fallback for
+ * contacts that cannot be addressed proactively.
  */
 export async function sendTextMessage(text: string, ctx: SendContext): Promise<void> {
   const body = typeof text === "string" ? text.trim() : "";
   if (!body) return;
   const target = ctx.target;
+  const proactive = proactiveTarget(ctx);
 
-  if (webhookUsable(target)) {
+  if (proactive) {
     try {
-      await ctx.api.sendSessionText({
+      await ctx.api.sendRobotText({
         credentials: ctx.credentials,
-        sessionWebhook: target.sessionWebhook,
+        target: proactive,
         text: body,
+        ...(ctx.markdown ? { markdown: true } : {}),
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
       return;
     } catch (error) {
-      const proactive = proactiveTarget(ctx);
-      if (!proactive) throw error;
-      // An expired or malformed webhook is expected after a long turn, and is
-      // the whole reason the robot API exists as a second route. Auth errors
-      // and rate limits are NOT route-specific, so they are rethrown instead
-      // of being retried over a second API.
+      // Auth errors and rate limits are NOT route-specific: the second API would
+      // fail the same way and spend another request doing it.
       if (isAuthError(error) || isRateLimitError(error) || isTransientError(error)) throw error;
+      // The robot refused this payload (blocked bot, deleted conversation): the
+      // webhook can still reach the same conversation.
+      if (!webhookUsable(target)) throw error;
     }
   }
 
-  const proactive = proactiveTarget(ctx);
-  if (!proactive) {
-    throw new Error("钉钉回复目标缺失（webhook 已过期且没有可用的用户 id）");
+  if (!webhookUsable(target)) {
+    throw new Error("钉钉回复目标缺失（既没有可用的用户 id，webhook 也已过期）");
   }
-  await ctx.api.sendRobotText({
+  await ctx.api.sendSessionText({
     credentials: ctx.credentials,
-    target: proactive,
-    text: body,
-    ...(ctx.markdown ? { markdown: true } : {}),
+    sessionWebhook: target.sessionWebhook,
+    // Plain text on purpose — this route does not render Markdown.
+    text: markdownToPlainText(body),
     ...(ctx.signal ? { signal: ctx.signal } : {}),
   });
 }

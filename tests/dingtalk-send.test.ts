@@ -1,5 +1,6 @@
 /**
- * Outbound facade: webhook first, robot API when the webhook is unusable.
+ * Outbound facade: robot API first (it renders Markdown), webhook as the
+ * plain-text fallback for contacts with no staff id.
  */
 
 import { describe, expect, it, vi } from "vitest";
@@ -22,75 +23,60 @@ function context(api: unknown, target: unknown) {
   return { api: api as never, credentials, robotCode: "robot", target: target as never };
 }
 
+const liveWebhook = {
+  conversationType: "single",
+  conversationId: "c1",
+  userId: "u1",
+  messageId: "m1",
+  sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=x",
+  sessionWebhookExpiresAt: Date.now() + 60_000,
+};
+
 describe("sendTextMessage", () => {
-  it("uses the session webhook while it is still valid", async () => {
+  it("uses the robot API so Markdown is actually rendered", async () => {
+    const api = makeApi();
+    await sendTextMessage("## 标题\n\n**加粗**", context(api, liveWebhook));
+    expect(api.sendRobotText).toHaveBeenCalledTimes(1);
+    expect(api.sendSessionText).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the webhook as PLAIN TEXT when the contact has no staff id", async () => {
     const api = makeApi();
     const target = {
       conversationType: "single",
       conversationId: "c1",
-      userId: "u1",
       messageId: "m1",
       sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=x",
       sessionWebhookExpiresAt: Date.now() + 60_000,
     };
-    await sendTextMessage("hello", context(api, target));
-    expect(api.sendSessionText).toHaveBeenCalledTimes(1);
+    await sendTextMessage("## 标题\n\n**加粗**", context(api, target));
     expect(api.sendRobotText).not.toHaveBeenCalled();
-  });
-
-  it("falls back to the robot API when the webhook has expired", async () => {
-    const api = makeApi();
-    const target = {
-      conversationType: "single",
-      conversationId: "c1",
-      userId: "u1",
-      messageId: "m1",
-      sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=x",
-      sessionWebhookExpiresAt: Date.now() - 1,
-    };
-    await sendTextMessage("hello", context(api, target));
-    expect(api.sendSessionText).not.toHaveBeenCalled();
-    expect(api.sendRobotText).toHaveBeenCalledWith(
-      expect.objectContaining({ target: { type: "user", userId: "u1", robotCode: "robot" } }),
+    expect(api.sendSessionText).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "标题\n\n加粗" }),
     );
   });
 
-  it("retries over the robot API when the webhook is rejected mid-flight", async () => {
+  it("falls back to the webhook when the robot API refuses the payload", async () => {
     const api = makeApi({
-      sendSessionText: vi.fn(async () => {
-        const error = new Error("expired");
-        (error as unknown as { code: string }).code = "send-rejected";
-        throw error;
+      sendRobotText: vi.fn(async () => {
+        throw new Error("refused");
       }),
     });
-    const target = {
-      conversationType: "single",
-      conversationId: "c1",
-      userId: "u1",
-      messageId: "m1",
-      sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=x",
-    };
-    await sendTextMessage("hello", context(api, target));
-    expect(api.sendRobotText).toHaveBeenCalledTimes(1);
+    await sendTextMessage("hello", context(api, liveWebhook));
+    expect(api.sendSessionText).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry an auth failure over a second API", async () => {
     const api = makeApi({
-      sendSessionText: vi.fn(async () => {
+      sendRobotText: vi.fn(async () => {
         throw new DingTalkApiError("http-error", "forbidden", { status: 401 });
       }),
     });
-    const target = {
-      conversationType: "single",
-      conversationId: "c1",
-      userId: "u1",
-      sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=x",
-    };
-    await expect(sendTextMessage("hello", context(api, target))).rejects.toBeInstanceOf(DingTalkApiError);
-    expect(api.sendRobotText).not.toHaveBeenCalled();
+    await expect(sendTextMessage("hello", context(api, liveWebhook))).rejects.toBeInstanceOf(DingTalkApiError);
+    expect(api.sendSessionText).not.toHaveBeenCalled();
   });
 
-  it("requires a proactive target when no webhook exists", async () => {
+  it("requires a target when neither route can reach the conversation", async () => {
     await expect(sendTextMessage("hello", context(makeApi(), undefined))).rejects.toThrow(/回复目标缺失/);
   });
 

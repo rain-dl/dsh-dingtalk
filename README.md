@@ -8,7 +8,7 @@
 用钉钉官方推荐的 **Stream 模式长连接**，不占端口、不要域名：
 
 - **收消息**：插件保持一条到钉钉的长连接，钉钉通过 Stream 回调把机器人消息推过来（`/v1.0/im/bot/messages/get`）。
-- **发消息**：优先用这次会话的 webhook 直接回；webhook 过期后改走机器人接口（`/v1.0/robot/oToMessages/batchSend`）。
+- **发消息**：走机器人接口（`/v1.0/robot/oToMessages/batchSend`），因为只有它会渲染 Markdown；会话 webhook 只作为没有 staff id 的外部联系人的兜底，且兜底时正文自动转成纯文本（webhook 在钉钉里不渲染 Markdown）。
 - **回答怎么显示**：用 **AI 卡片**流式呈现，边想边更新；卡片创建失败会自动回退成普通文本消息，不会没反应。
 - **文件与图片**：走钉钉媒体上传 + 文件/图片消息，附件先落到本机再交给 agent。
 

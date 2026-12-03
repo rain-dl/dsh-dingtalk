@@ -30,7 +30,7 @@
 | `src/dingtalk/stream.ts` | Stream 模式长连接：取 ticket、WebSocket、逐帧 ack、断线指数退避重连 |
 | `src/dingtalk/api.ts` | OpenAPI 客户端：access token 缓存、机器人发消息、媒体上传/下载、AI 卡片、reaction |
 | `src/dingtalk/credentials.ts` | AppKey / AppSecret / RobotCode 持久化（`credentials.json`，`0600`；环境变量兜底） |
-| `src/dingtalk/send.ts` | 出站门面：会话 webhook 与机器人接口自动降级 |
+| `src/dingtalk/send.ts` | 出站门面：机器人接口优先（渲染 Markdown），会话 webhook 为纯文本兜底 |
 | `src/dingtalk/card.ts` | 一轮一张 AI 卡片：节流、latest-wins、创建失败回退文本 |
 | `src/dingtalk/media.ts` | 入站附件：`downloadCode` → 签名 URL → 落盘 |
 | `src/bridge/*` | 渠道无关的桥逻辑（命令、会话、卡片竞速、出站队列） |
